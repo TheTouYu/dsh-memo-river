@@ -221,6 +221,12 @@ export interface MemoEngineOptions {
    * 独立脚本造的引擎无闸，行为与修复前一致。
    */
   gate?: <T>(fn: () => Promise<T>) => Promise<T>
+  /**
+   * 当前调用是否已持工作区闸（AsyncLocalStorage 判定）。单飞闸亲和性用：
+   * 持闸者不能 await 一个还在等闸的 building/loading（2026-12-07 生产死锁）。
+   * 缺省 false——独立脚本无闸语义，行为与修复前一致。
+   */
+  gateHeld?: () => boolean
 }
 
 export interface ArtifactState {
@@ -287,8 +293,21 @@ export class MemoEngine {
    * 也不引入任何进程级全局状态（DESIGN §5.2 纪律）。
    */
   private queue: Promise<unknown> = Promise.resolve()
-  /** 单飞：同一次资产构建被并发请求时只跑一遍（不是每个调用者各建一次）。 */
-  private building: Promise<ArtifactState> | null = null
+  /** 单飞：同一次资产构建被并发请求时只跑一遍（不是每个调用者各建一次）。
+   *
+   * `inGate` 记录该 promise 是否在**工作区串行闸内**创建。持闸调用者绝不能 await
+   * 一个 `inGate=false` 的构建：那个 promise 的 `gate()` 正排在本调用者持有的闸后，
+   * 等它 = 等自己放闸（2026-12-07 生产死锁，scripts/probe-gate-deadlock.mjs 复现）。
+   */
+  private building: {
+    promise: Promise<ArtifactState>
+    inGate: boolean
+    startedAt: number
+  } | null = null
+  /** 单飞被持闸者抢占的次数（诊断；正常应长期为 0）。 */
+  private singleFlightBypasses = 0
+  /** 当前调用是否持工作区闸（由 WorkspaceRuntime 注入；缺省恒 false）。 */
+  private readonly gateHeld: () => boolean
   /** 在飞 native AsyncTask 计数（SIGBUS 防护：>0 时 store 访问被护栏拒绝）。 */
   nativeBusy = 0
   /** 工作区串行闸（缺省恒等——独立脚本造的引擎保持修复前行为）。 */
@@ -297,6 +316,7 @@ export class MemoEngine {
   constructor(private readonly options: MemoEngineOptions) {
     this.kbm = loadKnowledgeBaseManager(options.vcpRoot)
     this.gate = options.gate ?? ((fn) => fn())
+    this.gateHeld = options.gateHeld ?? (() => false)
   }
 
   /** native AsyncTask 在飞期间执行 fn——计数器进出严格包裹提交/落定。 */
@@ -330,6 +350,19 @@ export class MemoEngine {
 
   get runtimeAvailable(): boolean {
     return this.runtime !== null
+  }
+
+  /** 单飞状态快照（看门狗诊断用；不触发任何原生动作）。 */
+  get singleFlightState(): {
+    building: { inGate: boolean; ageMs: number } | null
+    bypasses: number
+  } {
+    return {
+      building: this.building
+        ? { inGate: this.building.inGate, ageMs: Math.max(0, Date.now() - this.building.startedAt) }
+        : null,
+      bypasses: this.singleFlightBypasses,
+    }
   }
 
   /** 载入原生模块 + 重建两个索引（tag 走 recoverFromSqlite，日记走 addBatch）。自闸。 */
@@ -426,13 +459,22 @@ export class MemoEngine {
    */
   async ensureArtifact(force = false): Promise<ArtifactState> {
     // 单飞 + 串行：并发调用共享同一次构建，且构建期间不会有别的原生命令插进来。
-    if (this.building) return this.building
+    // 闸亲和性（2026-12-07）：持闸者只等「同样在闸内」的构建；闸外的 building 正排在本
+    // 调用者持有的闸后，等它必死锁 → 改为自己直接跑（gate 在闸内 ALS 直通，runExclusive
+    // 仍把原生命令串起来）。被抢占的构建稍后自行完成，artifactSig 比对使其几乎零成本。
+    const inGate = this.gateHeld()
+    const pending = this.building
+    if (pending) {
+      if (!(inGate && !pending.inGate)) return pending.promise
+      this.singleFlightBypasses += 1
+    }
     const run = this.gate(() => this.runExclusive(() => this.ensureArtifactLocked(force)))
-    this.building = run
+    const entry = { promise: run, inGate, startedAt: Date.now() }
+    this.building = entry
     try {
       return await run
     } finally {
-      if (this.building === run) this.building = null
+      if (this.building === entry) this.building = null
     }
   }
 

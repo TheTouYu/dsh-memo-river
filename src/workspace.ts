@@ -41,6 +41,22 @@ export interface ResolvedEmbed {
 /** 持闸工作区集合（AsyncLocalStorage）：withDb 同上下文重入直通判定用。 */
 const dbGateContext = new AsyncLocalStorage<ReadonlySet<WorkspaceRuntime>>()
 
+/** 看门狗阈值（ms）：持闸/等闸超过它告警一次；0=关闭。 */
+function gateWarnMs(): number {
+  const raw = process.env.MEMO_GATE_WARN_MS
+  if (raw === undefined || raw === '') return 120_000
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 0 ? n : 120_000
+}
+
+/** 看门狗重复告警间隔（ms）。 */
+function gateReportMs(): number {
+  const raw = process.env.MEMO_GATE_REPORT_MS
+  if (raw === undefined || raw === '') return 60_000
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 10 ? n : 60_000
+}
+
 export class WorkspaceRuntime {
   readonly logger: Logger
   readonly embed: EmbedClient
@@ -48,8 +64,16 @@ export class WorkspaceRuntime {
   private loaded = false
   private loadError: string | null = null
   /** 单飞：并发首次载入共享同一次 `engine.load()`（否则第二个调用者会把索引重建一遍，
-   *  把第一个正在用的 `tagIndex`/`runtime` 换掉——与 memo 代际竞态同族）。 */
-  private loading: Promise<boolean> | null = null
+   *  把第一个正在用的 `tagIndex`/`runtime` 换掉——与 memo 代际竞态同族）。
+   *
+   *  `inGate` 记录该 promise 是否在**工作区串行闸内**创建。持闸者不能 await 一个
+   *  `inGate=false` 的 loading（它正等持闸者放闸）——2026-12-07 生产死锁，
+   *  scripts/probe-gate-deadlock.mjs 复现。 */
+  private loading: {
+    promise: Promise<boolean>
+    inGate: boolean
+    startedAt: number
+  } | null = null
 
   /* ────────────── SIGBUS 防护串行闸（2026-09-28，机理见 store.ts 注释） ──────────────
    *
@@ -63,6 +87,12 @@ export class WorkspaceRuntime {
    * 代价：闸横跨 embed HTTP await（写入持闸数秒）——同工作区并发操作排队而非并行。 */
   private dbGate: Promise<unknown> = Promise.resolve()
   private corpusSignature: string | null = null
+  /** 看门狗：当前持闸起始时刻（null=空闲）；长持闸时写可归因告警，而不是无声冻结。 */
+  private gateHeldSince: number | null = null
+  /** 看门狗：排队等闸的调用数。 */
+  private gateWaiters = 0
+  /** 看门狗定时器（unref；仅长持闸时存在）。 */
+  private gateWatchdog: ReturnType<typeof setTimeout> | null = null
 
   private constructor(
     readonly paths: WorkspacePaths,
@@ -91,6 +121,7 @@ export class WorkspaceRuntime {
       diaryName: paths.bucket,
       store: this.store,
       gate: (fn) => this.withDb(fn),
+      gateHeld: () => this.holdsGate(),
     })
     KnowledgeStore.installGuard(this.store, () => this.assertStoreIdle())
   }
@@ -98,27 +129,114 @@ export class WorkspaceRuntime {
   /** 工作区串行闸：整段 fn 持锁执行；同一异步上下文重入直通（ALS 判定）。 */
   withDb<T>(fn: () => Promise<T>): Promise<T> {
     const held = dbGateContext.getStore()
-    if (held?.has(this)) return fn()
+    if (this.holdsGate()) return fn()
+    const queuedAt = Date.now()
+    this.gateWaiters += 1
     const run = this.dbGate.then(async () => {
+      this.gateWaiters = Math.max(0, this.gateWaiters - 1)
+      const waitMs = Date.now() - queuedAt
+      const warnMs = gateWarnMs()
+      if (warnMs > 0 && waitMs >= warnMs) {
+        this.logger.warn(
+          `gate-wait bucket=${this.paths.bucket} waited=${waitMs}ms waiters=${this.gateWaiters}（超过 ${warnMs}ms 仍未入闸）`,
+        )
+      }
       const next = new Set(held ?? [])
       next.add(this)
-      return withProcessLock(`${this.paths.dbPath}.memo-runtime`, () => dbGateContext.run(next, async () => {
-        const signature = String((this.store.db.prepare(
-          "SELECT value FROM kv_store WHERE key = 'memo:corpus-revision'",
-        ).get() as { value?: string } | undefined)?.value ?? '0')
-        if (this.loaded && this.corpusSignature !== signature) {
-          await this.engine.load()
-          this.logger.info('native-refreshed source=shared-database')
-        }
-        this.corpusSignature = signature
-        return fn()
-      }))
+      this.gateHeldSince = Date.now()
+      this.startGateWatchdog()
+      try {
+        return await withProcessLock(`${this.paths.dbPath}.memo-runtime`, () => dbGateContext.run(next, async () => {
+          const signature = String((this.store.db.prepare(
+            "SELECT value FROM kv_store WHERE key = 'memo:corpus-revision'",
+          ).get() as { value?: string } | undefined)?.value ?? '0')
+          if (this.loaded && this.corpusSignature !== signature) {
+            await this.engine.load()
+            this.logger.info('native-refreshed source=shared-database')
+          }
+          this.corpusSignature = signature
+          return fn()
+        }))
+      } finally {
+        this.gateHeldSince = null
+        this.stopGateWatchdog()
+      }
     })
     this.dbGate = run.then(
       () => undefined,
       () => undefined,
     )
     return run
+  }
+
+  /** 当前异步上下文是否已持本工作区闸（与 withDb 重入判定同一把尺）。 */
+  private holdsGate(): boolean {
+    return dbGateContext.getStore()?.has(this) === true
+  }
+
+  /** 读闸/单飞状态（诊断与探针；不参与业务，不做任何排队/IO）。 */
+  gateSnapshot(): {
+    heldMs: number
+    waiters: number
+    loading: { inGate: boolean; ageMs: number } | null
+    building: { inGate: boolean; ageMs: number } | null
+    bypasses: number
+  } {
+    const sf = this.engine.singleFlightState
+    return {
+      heldMs: this.gateHeldSince === null ? 0 : Math.max(0, Date.now() - this.gateHeldSince),
+      waiters: this.gateWaiters,
+      loading: this.loading
+        ? { inGate: this.loading.inGate, ageMs: Math.max(0, Date.now() - this.loading.startedAt) }
+        : null,
+      building: sf.building,
+      bypasses: sf.bypasses,
+    }
+  }
+
+  /** 长持闸看门狗：到阈值先告警一次，此后按 report 间隔重复；unref 不保活进程。 */
+  private startGateWatchdog(): void {
+    this.stopGateWatchdog()
+    const warnMs = gateWarnMs()
+    if (warnMs <= 0) return
+    const tick = (): void => {
+      if (this.gateHeldSince === null) return
+      const heldMs = Date.now() - this.gateHeldSince
+      if (heldMs < warnMs) {
+        this.gateWatchdog = setTimeout(tick, Math.max(10, warnMs - heldMs))
+      } else {
+        this.logGateWatchdog(heldMs)
+        this.gateWatchdog = setTimeout(tick, gateReportMs())
+      }
+      this.gateWatchdog.unref?.()
+    }
+    this.gateWatchdog = setTimeout(tick, warnMs)
+    this.gateWatchdog.unref?.()
+  }
+
+  private stopGateWatchdog(): void {
+    if (this.gateWatchdog === null) return
+    clearTimeout(this.gateWatchdog)
+    this.gateWatchdog = null
+  }
+
+  private logGateWatchdog(heldMs: number): void {
+    const sf = this.engine.singleFlightState
+    const loading = this.loading
+      ? `loading(inGate=${this.loading.inGate},ageMs=${Math.max(0, Date.now() - this.loading.startedAt)})`
+      : 'loading=off'
+    const building = sf.building
+      ? `building(inGate=${sf.building.inGate},ageMs=${sf.building.ageMs})`
+      : 'building=off'
+    this.logger.warn(
+      `gate-watchdog bucket=${this.paths.bucket} heldMs=${heldMs} waiters=${this.gateWaiters} ` +
+        `loaded=${this.loaded} ${loading} ${building} bypasses=${sf.bypasses} pid=${process.pid}`,
+    )
+    if (sf.building && !sf.building.inGate) {
+      this.logger.warn(
+        'gate-watchdog hint=闸外构建正在等闸，持闸者若 await 它即死锁（2026-12-07 形态；单飞闸亲和性修复后不应再出现）',
+      )
+    }
   }
 
   /** store 护栏检查：native AsyncTask 在飞时拒绝一切 store 访问（见类头注释③）。 */
@@ -200,11 +318,22 @@ export class WorkspaceRuntime {
     return this.loaded
   }
 
-  /** 载入原生索引（幂等 + 单飞；失败只记一次错误并降级为不可召回）。 */
+  /** 载入原生索引（幂等 + 单飞；失败只记一次错误并降级为不可召回）。
+   *
+   * 单飞闸亲和性（2026-12-07）：`loading` 可能是一个正在 `dbGate` 队列里等闸的 promise；
+   * 持闸调用者 await 它 = 等自己放闸（生产死锁，scripts/probe-gate-deadlock.mjs 复现）。
+   * 持闸者遇到闸外 loading 时自行载入（engine.load 在本上下文经 ALS 直通）。 */
   async ensureLoaded(): Promise<boolean> {
     if (this.loaded) return true
     if (this.loadError !== null) return false
-    if (this.loading) return this.loading
+    const inGate = this.holdsGate()
+    const pending = this.loading
+    if (pending) {
+      if (!(inGate && !pending.inGate)) return pending.promise
+      this.logger.warn(
+        `native-load-singleflight-bypass bucket=${this.paths.bucket}（持闸者不等待闸外 loading，自行载入）`,
+      )
+    }
     const run = (async (): Promise<boolean> => {
       try {
         await this.engine.load()
@@ -217,11 +346,12 @@ export class WorkspaceRuntime {
         return false
       }
     })()
-    this.loading = run
+    const entry = { promise: run, inGate, startedAt: Date.now() }
+    this.loading = entry
     try {
       return await run
     } finally {
-      if (this.loading === run) this.loading = null
+      if (this.loading === entry) this.loading = null
     }
   }
 
@@ -264,6 +394,8 @@ export class WorkspaceRuntime {
   }
 
   close(): void {
+    this.stopGateWatchdog()
+    this.gateHeldSince = null
     try {
       this.engine.dispose()
     } catch {
