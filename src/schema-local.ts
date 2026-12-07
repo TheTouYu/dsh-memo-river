@@ -38,4 +38,14 @@ export const LOCAL_SCHEMA_STATEMENTS: readonly string[] = [
     );`,
   `CREATE INDEX IF NOT EXISTS idx_memo_supersessions_new
         ON memo_supersessions(new_file_id);`,
+  // Persistent revisions also observe writes from a previously started DSH process.
+  ...['files', 'chunks', 'tags', 'file_tags'].flatMap((table) =>
+    ['INSERT', 'UPDATE', 'DELETE'].map((event) =>
+      `CREATE TRIGGER IF NOT EXISTS memo_revision_${table}_${event}
+        AFTER ${event} ON ${table} BEGIN
+          INSERT INTO kv_store(key, value) VALUES ('memo:corpus-revision', '1')
+          ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;
+        END`,
+    ),
+  ),
 ]

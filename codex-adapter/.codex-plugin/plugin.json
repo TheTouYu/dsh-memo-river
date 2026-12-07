@@ -1,0 +1,13 @@
+{
+  "name": "memo-river",
+  "version": "0.1.0",
+  "description": "与 DSH 共享项目记忆，自动召回、15 个记忆工具与草稿维护。",
+  "skills": "./skills",
+  "mcpServers": "./.mcp.json",
+  "hooks": "./hooks/hooks.json",
+  "interface": {
+    "displayName": "记忆河流",
+    "shortDescription": "自动召回项目经验，延续 DSH 记忆",
+    "capabilities": ["Read", "Write"]
+  }
+}

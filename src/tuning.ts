@@ -108,9 +108,13 @@ function configSection(config: Config, target: 'inject' | 'write' | undefined): 
 
 /** 预设级覆盖文件（测试可换路径）。 */
 let tuningFile = join(homedir(), '.dsh/.agent-presets/memo-river/tuning.json')
-export function setTuningFileForTest(path: string): void {
+export function setTuningFile(path: string): void {
+  if (tuningFile === path) return
   tuningFile = path
+  fileMtimeMs = 0
+  fileValues = {}
 }
+export { setTuningFile as setTuningFileForTest }
 
 const sessionTuning = new Map<string, Record<string, number>>()
 let fileMtimeMs = 0

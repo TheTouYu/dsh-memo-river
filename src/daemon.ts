@@ -8,7 +8,8 @@
  *     垃圾判定先于 Tag 判定；**绝不代批**——D10 机械批准污染教训）
  * ④ 节流与退避：默认 15 分钟一轮；连续失败指数退避；每轮耗时与结果写日志
  */
-import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import type { Config } from './config.js'
 import { candidateReportPath, writeCandidateReport } from './consolidation.js'
@@ -44,7 +45,7 @@ export interface DaemonOptions {
   /** 注册周期任务；返回 disposer（调用方保证随 fiber 释放）。 */
   setInterval(fn: () => void, ms: number): () => void
   /** 取出并清空待落盘草稿（按工作区过滤由调用方负责）。 */
-  takeDrafts(): Array<{ state: { sessionId: string; cwd: string | null }; draft: PendingDraft }>
+  takeDrafts(): Array<{ state: { sessionId: string; cwd: string | null; pendingDraft?: PendingDraft | null }; draft: PendingDraft }>
 }
 
 export class WorkspaceDaemon {
@@ -76,7 +77,7 @@ export class WorkspaceDaemon {
     if (this.timer || !this.options.config.maintenance.enabled) return
     const delay = this.nextDelay()
     this.timer = this.options.setInterval(() => {
-      void this.runOnce()
+      void this.runScheduled().catch((error) => this.options.log('warn', `guardian-scheduled-failed: ${String(error)}`))
     }, delay)
     this.options.log(
       'info',
@@ -87,6 +88,25 @@ export class WorkspaceDaemon {
   stop(): void {
     this.timer?.()
     this.timer = null
+  }
+
+  /** Wait behind maintenance already admitted to the workspace gate. */
+  async drain(): Promise<void> {
+    await this.options.workspace.withDb(async () => {
+      await this.options.workspace.embed.flushCache()
+    })
+  }
+
+  /** A persisted cadence prevents DSH and Codex timers from duplicating maintenance. */
+  async runScheduled(): Promise<GuardianRound | null> {
+    return this.options.workspace.withDb(async () => {
+      const db = this.options.workspace.store.db
+      const previous = db.prepare("SELECT value FROM kv_store WHERE key = 'memo:maintenance:last-at'").get() as { value?: string } | undefined
+      if (Date.now() - Number(previous?.value ?? 0) < this.nextDelay()) return null
+      const round = await this.runOnceLocked()
+      if (round.ok) db.prepare("INSERT INTO kv_store(key,value) VALUES ('memo:maintenance:last-at',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(String(Date.now()))
+      return round
+    })
   }
 
   /** ④ 连续失败指数退避（上限 maxBackoff 倍）。 */
@@ -258,17 +278,23 @@ export class WorkspaceDaemon {
         // 判归属（初版遗留的第二道门）会静默丢草稿——P3-c 实证：draft-collected 在、round drafts=0。
         let own = false
         try {
-          own = acquireWorkspace(state.cwd, this.options.config).paths.hash === workspace.paths.hash
+          own = state.cwd === workspace.paths.cwd || acquireWorkspace(state.cwd, this.options.config).paths.hash === workspace.paths.hash
         } catch {
           own = false
         }
-        if (!own) continue
+        if (!own) {
+          if (!state.pendingDraft) state.pendingDraft = draft
+          continue
+        }
       }
       try {
         mkdirSync(workspace.paths.pendingDir, { recursive: true })
         const date = new Date(draft.at).toISOString().slice(0, 10)
         const slug = (draft.userText || 'turn').replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 30) || 'turn'
-        const file = join(workspace.paths.pendingDir, `${date}-${slug}-t${draft.turn}.md`)
+        const sessionKey = createHash('sha256').update(state.sessionId).digest('hex').slice(0, 12)
+        const filename = `${date}-${slug}-${sessionKey}-t${draft.turn}.md`
+        const file = join(workspace.paths.pendingDir, filename)
+        if (['approved', 'rejected'].some((dir) => existsSync(join(workspace.paths.root, dir, filename)))) continue
         const body = [
           `# 候选草稿（等确认，未入库）`,
           '',
@@ -294,9 +320,12 @@ export class WorkspaceDaemon {
           '',
           `> 本文件是**草稿**：确认后用 memo_write 显式入库（会走 Tag 校验与枢纽闸门）。`,
         ].join('\n')
-        writeFileSync(file, body)
+        const temporary = `${file}.${process.pid}.tmp`
+        writeFileSync(temporary, body)
+        renameSync(temporary, file)
         written += 1
       } catch (e) {
+        if (!state.pendingDraft) state.pendingDraft = draft
         this.options.log('warn', `draft-write-failed: ${String((e as Error)?.message ?? e)}`)
       }
     }

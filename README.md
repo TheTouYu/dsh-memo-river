@@ -3,6 +3,8 @@
 把 **VCPToolBox 的 TagMemo / RiverMemo 记忆算法**接进 DSH，做成 agent preset `memo-river`：
 **被动注入为主干、工具补证、守护维护**。
 
+Windows Codex 桌面版接入与共享记忆安装见 [codex-adapter/README.md](./codex-adapter/README.md)。
+
 **三条命令跑起来**（完整版：[`docs/GETTING-STARTED.md`](./docs/GETTING-STARTED.md)）：
 
 ```bash

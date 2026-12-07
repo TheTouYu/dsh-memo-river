@@ -20,7 +20,10 @@
   },
   "license": "BSD-3-Clause",
   "dependencies": {
-    "undici": "^8.10.2"
+    "proper-lockfile": "^4.1.2",
+    "smol-toml": "^1.9.1",
+    "undici": "^8.10.2",
+    "yaml": "^2.9.1"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-llm": ">=0.0.1-rc <2",
@@ -49,6 +52,10 @@
   "scripts": {
     "setup": "node scripts/setup.mjs",
     "doctor": "node scripts/doctor.mjs",
+    "codex:build": "node node_modules/typescript/lib/tsc.js -p . && node codex-adapter/build.mjs",
+    "codex:install": "node codex-adapter/install.mjs",
+    "codex:doctor": "node codex-adapter/doctor.mjs",
+    "codex:test": "node scripts/acceptance-codex.mjs && node scripts/acceptance-shared-process.mjs",
     "build": "node scripts/setup.mjs",
     "build:kernel": "node scripts/setup.mjs --kernel-only",
     "typecheck": "tsc -p tsconfig.json --noEmit"

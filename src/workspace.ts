@@ -23,6 +23,7 @@ import {
 } from './runtime.js'
 import { KnowledgeStore } from './store.js'
 import { recall, type RecallOptions, type RecallOutcome } from './recall.js'
+import { withProcessLock } from './process-lock.js'
 
 export interface ResolvedEmbed {
   apiUrl: string
@@ -61,6 +62,7 @@ export class WorkspaceRuntime {
    *      直接抛错——把未收敛到闸内的漏网访问变成可归因异常，而不是崩溃。
    * 代价：闸横跨 embed HTTP await（写入持闸数秒）——同工作区并发操作排队而非并行。 */
   private dbGate: Promise<unknown> = Promise.resolve()
+  private corpusSignature: string | null = null
 
   private constructor(
     readonly paths: WorkspacePaths,
@@ -100,7 +102,17 @@ export class WorkspaceRuntime {
     const run = this.dbGate.then(async () => {
       const next = new Set(held ?? [])
       next.add(this)
-      return dbGateContext.run(next, fn)
+      return withProcessLock(`${this.paths.dbPath}.memo-runtime`, () => dbGateContext.run(next, async () => {
+        const signature = String((this.store.db.prepare(
+          "SELECT value FROM kv_store WHERE key = 'memo:corpus-revision'",
+        ).get() as { value?: string } | undefined)?.value ?? '0')
+        if (this.loaded && this.corpusSignature !== signature) {
+          await this.engine.load()
+          this.logger.info('native-refreshed source=shared-database')
+        }
+        this.corpusSignature = signature
+        return fn()
+      }))
     })
     this.dbGate = run.then(
       () => undefined,

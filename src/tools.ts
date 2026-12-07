@@ -39,6 +39,7 @@ import { listSessions, noteRecentWrite, peekSession } from './session.js'
 import type { RecallOptions } from './recall.js'
 import type { Logger } from './runtime.js'
 import { memoRiverRoot } from './runtime.js'
+import { withProcessLock } from './process-lock.js'
 import { acquireBucketRuntime, listBuckets, readInheritConfig, resolveBucket, type WorkspaceRuntime } from './workspace.js'
 
 const TEXT_OUTPUT = {
@@ -945,6 +946,21 @@ export function installTools(
           execute?: (a: Record<string, unknown>, e: unknown) => unknown
         }
         if (t && typeof t.name === 'string') registeredToolNames.add(t.name)
+        if (t && typeof t.execute === 'function' && ['memo_write', 'memo_update', 'memo_merge', 'memo_supersede'].includes(t.name ?? '')) {
+          const execute = t.execute.bind(t)
+          t.execute = async (args, exec) => {
+            const base = deps.getWorkspace(viewerOf(exec).cwd)
+            const routed = routeWorkspaceByFolder(args.folder, base, config)
+            if (!routed.ok) return routed.error
+            return routed.target.withDb(async () => execute(args, exec))
+          }
+        }
+        if (t && typeof t.execute === 'function' && ['memo_approve', 'memo_discard'].includes(t.name ?? '')) {
+          const execute = t.execute.bind(t)
+          t.execute = async (args, exec) => withProcessLock(
+            join(memoRiverRoot(), 'draft-disposition'), async () => execute(args, exec),
+          )
+        }
         if (t && typeof t.name === 'string' && typeof t.execute === 'function' && t.name !== 'memo_selfcheck') {
           const inner = t.execute.bind(t)
           const toolName = t.name

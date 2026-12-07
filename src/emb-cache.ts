@@ -33,6 +33,7 @@
 
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, truncateSync, writeFileSync } from 'node:fs'
 import { appendFile, open, rename, stat, writeFile } from 'node:fs/promises'
+import { withProcessLock, withProcessLockSync } from './process-lock.js'
 import { dirname } from 'node:path'
 
 /** `emb-cache.json` → 同目录同前缀的二进制主文件 `emb-cache.bin`。 */
@@ -305,7 +306,12 @@ export class EmbCache {
     this.debounceMs = options.debounceMs ?? DEFAULT_DEBOUNCE_MS
     this.logger = options.logger
     const t0 = Date.now()
-    this.load()
+    mkdirSync(dirname(this.binPath), { recursive: true })
+    try {
+      withProcessLockSync(`${this.binPath}.memo-cache`, () => this.load())
+    } catch (error) {
+      this.logger?.warn(`emb-cache load deferred: ${String(error)}`)
+    }
     this.loadMs = Date.now() - t0
     liveCaches.add(this)
     installExitHook()
@@ -535,7 +541,7 @@ export class EmbCache {
     const body = Buffer.concat(recs.map(([k, v]) => encodeRecord(k, v)))
     try {
       mkdirSync(dirname(this.binPath), { recursive: true })
-      this.appendGuardedSync(body)
+      withProcessLockSync(`${this.binPath}.memo-cache`, () => this.appendGuardedSync(body))
     } catch {
       /* 退出路径静默 */
     }
@@ -693,7 +699,8 @@ export class EmbCache {
     const body = Buffer.concat(recs.map(([k, v]) => encodeRecord(k, v)))
     try {
       // 每次 append 前都验盘上头还在不在（见 appendGuarded：第三路径就是「头没了还照 append」）
-      await this.appendGuarded(body)
+      this.ensureDirSync()
+      await withProcessLock(`${this.binPath}.memo-cache`, () => this.appendGuarded(body))
     } catch (e) {
       // 回填（仅当内存里还是同一份向量——已被逐出/覆盖的不再落盘），下次去抖窗口重试
       for (const [k, v] of recs) if (this.map.get(k) === v) this.pending.set(k, v)
@@ -701,7 +708,10 @@ export class EmbCache {
       this.schedule()
       return
     }
-    void this.maybeCompact()
+    await withProcessLock(`${this.binPath}.memo-cache`, async () => {
+      // A peer appended since our snapshot. Keep its records for the next load.
+      if ((await stat(this.binPath)).size === this.fileBytes) await this.maybeCompact()
+    })
   }
 
   /**
