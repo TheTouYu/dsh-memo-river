@@ -1,0 +1,12 @@
+{
+  "name": "@local/dsh-memo-river-ops-preset",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "记忆河流（Memo River）+ dsh-ops 组合预设：独立 bundle，只声明一个 agent preset。",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
