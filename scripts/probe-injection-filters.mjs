@@ -126,18 +126,149 @@ const NOW = 1_800_000_000_000
   check(9, '元操作窗口：最近 3 条带工具调用的 assistant 全为 compress/acp_status/search_context → true；混入任务工具 → false；会话考古 bash → true',
     isMetaOperationWindow(meta3) === true && isMetaOperationWindow(mixed) === false && isMetaOperationWindow(arch) === true && isMetaOperationWindow([]) === false,
     ['meta3=true（03:37 考古/D33 形态抑制）；mixed=false（一票否决）；arch=true（.dsh/sessions 读数也算元操作）；空=false'])
-  const wait = [
-    { role: 'user', content: [{ type: 'text', text: 'u' }] },
-    ac([{ n: 'job_output', a: { job_id: 'bash-1502' } }]),
-  ]
-  const sleepPoll = [ac([{ n: 'bash', a: { command: 'sleep 240; cat /tmp/round2.log' } }])]
-  const shortSleep = [ac([{ n: 'bash', a: { command: 'sleep 0.5; xdotool key Esc' } }])]
-  const plain = [{ role: 'assistant', content: [{ type: 'text', text: '汇报' }] }]
-  const w1 = detectWaitingWindow(wait)
-  const w2 = detectWaitingWindow(sleepPoll)
-  check(10, '等待窗口：job_output → {jobId}；sleep ≥20s → {null}；sleep 0.5 / 纯汇报 → null',
-    w1 && w1.jobId === 'bash-1502' && w2 && w2.jobId === null && detectWaitingWindow(shortSleep) === null && detectWaitingWindow(plain) === null,
-    [`job_output → ${JSON.stringify(w1)}；sleep 240 → ${JSON.stringify(w2)}；sleep 0.5=正常节奏=null；纯汇报=null`])
+  // 真实 DSH：assistant.content 的 tool-call.arguments 是 JSON 字符串；结果另起 role:'tool'，
+  // toolCallId 与 source.callId 都对齐原 tool-call.id，文本块尾行由 dsh-tool-jobs 渲染 statusLine。
+  const waitCall = (id, jobId, extra = {}) => ({
+    type: 'tool-call', id, name: 'job_output',
+    arguments: JSON.stringify({ job_id: jobId, wait: true, ...extra }),
+  })
+  const bashCall = (id, command) => ({
+    type: 'tool-call', id, name: 'bash', arguments: JSON.stringify({ command }),
+  })
+  const waitStep = (...calls) => ({
+    role: 'assistant', id: 'msg-assistant',
+    content: [{ type: 'text', text: '继续处理这个任务。' }, ...calls],
+  })
+  const toolResult = (callId, text, over = {}) => ({
+    role: 'tool', id: `msg-tool-${callId}`, toolCallId: callId, source: { kind: 'tool', callId },
+    content: [{ type: 'text', text }], ...over,
+  })
+  const waitCases = []
+  const expectWait = (label, log, want) => waitCases.push({ label, want, actual: detectWaitingWindow(log) })
+
+  // 阳性：仅整步都在显式等待且结果尾行证明仍在 running（含真实 JSON 参数 / 旧对象夹具兼容）。
+  expectWait('JSON 参数 + running', [
+    waitStep(waitCall('c-wait', 'bash-1502')),
+    toolResult('c-wait', 'step 1 output\n[status: running]'),
+  ], { jobId: 'bash-1502' })
+  expectWait('running + detail', [
+    waitStep(waitCall('c-detail', 'bash-detail')),
+    toolResult('c-detail', '[status: running, still waiting on build]'),
+  ], { jobId: 'bash-detail' })
+  expectWait('旧对象参数兼容', [
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'c-legacy', name: 'job_output', arguments: { job_id: 'bash-legacy', wait: true } }] },
+    toolResult('c-legacy', '[status: running]'),
+  ], { jobId: 'bash-legacy' })
+  expectWait('多个显式等待均 running（结果反序）', [
+    waitStep(waitCall('c-a', 'bash-a'), waitCall('c-b', 'bash-b')),
+    toolResult('c-b', '[status: running]'),
+    toolResult('c-a', '[status: running]'),
+  ], { jobId: 'bash-a' })
+  expectWait('sleep ≥20s（真实 JSON 参数，无结果仍兼容）', [
+    waitStep(bashCall('c-sleep', 'sleep 240; cat /tmp/round2.log')),
+  ], { jobId: null })
+  expectWait('sleep ≥20s（旧对象参数兼容）', [
+    waitStep({ type: 'tool-call', id: 'c-sleep-old', name: 'bash', arguments: { command: 'sleep 20' } }),
+  ], { jobId: null })
+
+  // 阴性：收取已完成、非等待、失败、无对齐证据、混合工作、长 sleep 混入其他工具均不得催写。
+  expectWait('已完成作业', [
+    waitStep(waitCall('c-done', 'bash-done')),
+    toolResult('c-done', 'final output\n[status: completed]'),
+  ], null)
+  expectWait('正文含 running 字样但尾行为 completed', [
+    waitStep(waitCall('c-done-body', 'bash-done-body')),
+    toolResult('c-done-body', 'echo "[status: running]"\n[status: completed]'),
+  ], null)
+  for (const status of ['stopping', 'killed', 'failed']) {
+    expectWait(`非运行状态：${status}`, [
+      waitStep(waitCall(`c-${status}`, 'bash-terminal')),
+      toolResult(`c-${status}`, `[status: ${status}]`),
+    ], null)
+  }
+  expectWait('非等待：wait 省略', [
+    waitStep({ type: 'tool-call', id: 'c-poll', name: 'job_output', arguments: JSON.stringify({ job_id: 'bash-live' }) }),
+    toolResult('c-poll', '[status: running]'),
+  ], null)
+  expectWait('非等待：wait:false', [
+    waitStep({ type: 'tool-call', id: 'c-false', name: 'job_output', arguments: JSON.stringify({ job_id: 'bash-live', wait: false }) }),
+    toolResult('c-false', '[status: running]'),
+  ], null)
+  expectWait('非等待：wait 非布尔 true', [
+    waitStep({ type: 'tool-call', id: 'c-str-true', name: 'job_output', arguments: JSON.stringify({ job_id: 'bash-live', wait: 'true' }) }),
+    toolResult('c-str-true', '[status: running]'),
+  ], null)
+  expectWait('失败工具结果 isError:true（即便文本伪装 running）', [
+    waitStep(waitCall('c-error', 'bash-live')),
+    toolResult('c-error', 'tool failed\n[status: running]', { isError: true }),
+  ], null)
+  expectWait('失败工具结果（纯错误文本）', [
+    waitStep(waitCall('c-error-text', 'bash-live')),
+    toolResult('c-error-text', 'Error: Job not found'),
+  ], null)
+  expectWait('无工具结果', [waitStep(waitCall('c-missing', 'bash-live'))], null)
+  expectWait('callId 错位（source.callId）', [
+    waitStep(waitCall('c-wait', 'bash-live')),
+    toolResult('c-other', '[status: running]', { toolCallId: 'c-wait' }),
+  ], null)
+  expectWait('callId 错位（toolCallId）', [
+    waitStep(waitCall('c-wait', 'bash-live')),
+    toolResult('c-wait', '[status: running]', { toolCallId: 'c-other' }),
+  ], null)
+  expectWait('旧 user 包壳结果（非真实 role:tool）', [
+    waitStep(waitCall('c-wait', 'bash-live')),
+    { role: 'user', source: { kind: 'tool', callId: 'c-wait' }, content: [{ type: 'tool-result', content: [{ type: 'text', text: '[status: running]' }] }] },
+  ], null)
+  expectWait('tool-call 缺 callId', [
+    waitStep({ type: 'tool-call', name: 'job_output', arguments: JSON.stringify({ job_id: 'bash-live', wait: true }) }),
+    toolResult('c-unidentified', '[status: running]'),
+  ], null)
+  expectWait('参数 JSON 截断', [
+    waitStep({ type: 'tool-call', id: 'c-bad-json', name: 'job_output', arguments: '{"job_id":"bash-live","wait":true' }),
+    toolResult('c-bad-json', '[status: running]'),
+  ], null)
+  expectWait('参数不是对象', [
+    waitStep({ type: 'tool-call', id: 'c-array', name: 'job_output', arguments: '["bash-live"]' }),
+    toolResult('c-array', '[status: running]'),
+  ], null)
+  expectWait('缺 job_id', [
+    waitStep({ type: 'tool-call', id: 'c-noid', name: 'job_output', arguments: JSON.stringify({ wait: true }) }),
+    toolResult('c-noid', '[status: running]'),
+  ], null)
+  expectWait('状态行后还有文字', [
+    waitStep(waitCall('c-tail', 'bash-live')),
+    toolResult('c-tail', '[status: running]\nmore output after status'),
+  ], null)
+  expectWait('混合：显式 wait + 独立 bash 工作', [
+    waitStep(waitCall('c-wait', 'bash-live'), bashCall('c-work', 'echo independent work')),
+    toolResult('c-wait', '[status: running]'),
+    toolResult('c-work', 'independent work'),
+  ], null)
+  expectWait('混合：显式 wait + 非等待 job_output', [
+    waitStep(waitCall('c-wait', 'bash-live'), { type: 'tool-call', id: 'c-poll-mix', name: 'job_output', arguments: JSON.stringify({ job_id: 'bash-other' }) }),
+    toolResult('c-wait', '[status: running]'),
+    toolResult('c-poll-mix', '[status: running]'),
+  ], null)
+  expectWait('混合：running wait + completed wait', [
+    waitStep(waitCall('c-run', 'bash-run'), waitCall('c-fin', 'bash-fin')),
+    toolResult('c-run', '[status: running]'),
+    toolResult('c-fin', '[status: completed]'),
+  ], null)
+  expectWait('混合：长 sleep + 另一工具', [
+    waitStep(bashCall('c-sleep-mix', 'sleep 240'), { type: 'tool-call', id: 'c-list', name: 'job_list', arguments: '{}' }),
+    toolResult('c-list', 'bash-other [bash] running — build'),
+  ], null)
+  expectWait('短 sleep 0.5s', [waitStep(bashCall('c-short', 'sleep 0.5; xdotool key Esc'))], null)
+  expectWait('纯文字汇报 / 空日志', [{ role: 'assistant', content: [{ type: 'text', text: '汇报' }] }], null)
+  expectWait('空日志', [], null)
+
+  const waitFailed = waitCases.filter((c) => JSON.stringify(c.actual) !== JSON.stringify(c.want))
+  const waitPositive = waitCases.filter((c) => c.want !== null).length
+  check(10, `等待窗口（${waitCases.length} 例，真实 DSH 形状）：仅显式 wait:true 且对齐成功结果仍 running 才触发；非等待/已完成/失败/错位/混合工作不触发；sleep 分支兼容`,
+    waitFailed.length === 0,
+    waitFailed.length > 0
+      ? waitFailed.map((c) => `${c.label}：期望 ${JSON.stringify(c.want)}，实际 ${JSON.stringify(c.actual)}`)
+      : [`通过 ${waitCases.length}/${waitCases.length}（阳性 ${waitPositive}：JSON/对象参数、running/detail、多等待、长 sleep；阴性 ${waitCases.length - waitPositive}：完成/非运行状态、非等待、isError、缺结果、callId 双向错位、坏参数、混合工作、短 sleep/纯汇报/空日志）`])
 }
 
 /* ═══ ⑪-⑫ §3 修法5：等待锚触发语义 ═══ */

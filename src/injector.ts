@@ -529,40 +529,109 @@ export const WAITING_SLEEP_SECONDS = 20
 /** §3 修法5：等待锚的最小步距（距上次写入/提醒 ≥3 步才在等待窗口催——刚写完不连拍）。 */
 export const WAITING_NUDGE_MIN_STEPS = 3
 
+/** 解析 tool-call.arguments：真实 DSH 日志保存 JSON 字符串，旧合成夹具可能直接给对象。 */
+function waitingToolArgs(raw: unknown): Record<string, unknown> | null {
+  let value: unknown = raw
+  if (typeof raw === 'string') {
+    try {
+      value = JSON.parse(raw) as unknown
+    } catch {
+      return null
+    }
+  }
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null
+}
+
+/** 取与 callId 唯一对齐、非失败的真实 DSH tool 结果文本；缺失/错位/重复一律无证据。 */
+function alignedToolResultText(log: readonly unknown[], assistantIndex: number, callId: string): string | null {
+  const matched: Record<string, unknown>[] = []
+  for (let i = assistantIndex + 1; i < log.length; i++) {
+    const m = log[i] as {
+      role?: unknown
+      source?: { kind?: unknown; callId?: unknown }
+      toolCallId?: unknown
+      isError?: unknown
+      content?: unknown
+    } | null
+    if (m?.role !== 'tool' || m.source?.kind !== 'tool' || m.source.callId !== callId) continue
+    if (m.toolCallId !== undefined && m.toolCallId !== callId) continue // 自相矛盾的对齐字段不算证据
+    matched.push(m as Record<string, unknown>)
+  }
+  if (matched.length !== 1) return null
+  const result = matched[0] as { isError?: unknown; content?: unknown }
+  if (result.isError === true) return null
+  if (typeof result.content === 'string') return result.content
+  if (!Array.isArray(result.content)) return null
+  const texts: string[] = []
+  for (const b of result.content) {
+    if (!b || typeof b !== 'object' || (b as { type?: unknown }).type !== 'text') continue
+    const text = (b as { text?: unknown }).text
+    if (typeof text === 'string') texts.push(text)
+  }
+  return texts.length > 0 ? texts.join('\n') : null
+}
+
+/** dsh-tool-jobs 的成功 tool 结果以 `\n[status: <status>[, <detail>]]` 收尾；只认仍在 running 的尾行。 */
+function jobOutputStillRunning(text: string): boolean {
+  const trimmed = text.trimEnd()
+  const lastLine = trimmed.slice(trimmed.lastIndexOf('\n') + 1).replace(/\r$/, '')
+  return /^\[status: running(?:, [^\r\n]*)?\]$/.test(lastLine)
+}
+
 /**
- * §3 修法5：等待窗口检测——最近一条 assistant 消息的工具调用是 `job_output`（等待语义
- * 内建）或 bash 且命令含 ≥WAITING_SLEEP_SECONDS 秒的 sleep（轮询等待）→ 等待中。
+ * §3 修法5：等待窗口检测——最近一条 assistant 消息必须整步都是在等待：
+ *   · `job_output` 显式 `wait: true`，且同一 callId 的成功工具结果尾行证明 job 仍 `running`；
+ *   · 或 bash 命令含 ≥WAITING_SLEEP_SECONDS 秒的 sleep（轮询等待，无 jobId）。
+ * 真实 DSH 的 arguments 是 JSON 字符串（兼容旧对象夹具）。非等待、已完成/失败、结果缺失或
+ * callId 未对齐、混入其他工作，都不算模型无事可做的等待窗口。sleep 分支不要求工具结果。
  * 证据（PLAN §3 修法 5）：模型两次自发在等待窗口写日记（长会话 09:15 / 短会话 14:57），
  * 而虚高增量催写在同一窗口被无视——等待才是写日记的真时机。
  */
 export function detectWaitingWindow(log: readonly unknown[]): WaitingSignal | null {
+  let assistantIndex = -1
   for (let i = log.length - 1; i >= 0; i--) {
-    const m = log[i] as { role?: string; content?: unknown }
-    if (m.role !== 'assistant') continue
-    const content = m.content
-    if (!Array.isArray(content)) return null // 最近一条 assistant 无工具调用（纯汇报）→ 非等待
-    const calls = content.filter(
-      (b) => !!b && typeof b === 'object' && (b as { type?: string }).type === 'tool-call',
-    )
-    if (calls.length === 0) return null
-    for (const c of calls) {
-      const name = String((c as { name?: string }).name ?? '')
-      if (name === 'job_output') {
-        const jid = (c as { arguments?: { job_id?: unknown } }).arguments?.job_id
-        return { jobId: typeof jid === 'string' && jid ? jid : null }
-      }
-      if (name === 'bash') {
-        const args = (c as { arguments?: { command?: unknown } }).arguments
-        const cmd = typeof args?.command === 'string' ? args.command : String(JSON.stringify(args ?? ''))
-        if (/\bsleep\s+(\d+(?:\.\d+)?)/.test(cmd)) {
-          const secs = Number(RegExp.$1)
-          if (secs >= WAITING_SLEEP_SECONDS) return { jobId: null }
-        }
-      }
+    if ((log[i] as { role?: unknown } | null)?.role === 'assistant') {
+      assistantIndex = i
+      break
     }
-    return null
   }
-  return null
+  if (assistantIndex < 0) return null
+  const content = (log[assistantIndex] as { content?: unknown } | null)?.content
+  if (!Array.isArray(content)) return null // 最近一条 assistant 无工具调用（纯汇报）→ 非等待
+  const calls = content.filter(
+    (b) => !!b && typeof b === 'object' && (b as { type?: unknown }).type === 'tool-call',
+  )
+  if (calls.length === 0) return null
+
+  const seenCallIds = new Set<string>()
+  let waitedJobId: string | null = null
+  for (const rawCall of calls) {
+    const c = rawCall as { id?: unknown; name?: unknown; arguments?: unknown }
+    const args = waitingToolArgs(c.arguments)
+    if (args === null) return null // 任一调用参数不可解析/不是对象 → 不能证明整步只在等待
+    if (c.name === 'job_output') {
+      const jid = args.job_id
+      if (args.wait !== true || typeof jid !== 'string' || jid.trim().length === 0) return null // 非等待或非法 job_id
+      if (typeof c.id !== 'string' || c.id.length === 0 || seenCallIds.has(c.id)) return null
+      seenCallIds.add(c.id)
+      const text = alignedToolResultText(log, assistantIndex, c.id)
+      if (text === null || !jobOutputStillRunning(text)) return null // 无结果/失败/错位/已完成/停止中均不算
+      if (waitedJobId === null) waitedJobId = jid
+      continue
+    }
+    if (c.name === 'bash') {
+      const cmd = typeof args.command === 'string' ? args.command : ''
+      if (/\bsleep\s+(\d+(?:\.\d+)?)/.test(cmd)) {
+        const secs = Number(RegExp.$1)
+        if (secs >= WAITING_SLEEP_SECONDS) continue
+      }
+      return null // bash 不是长 sleep 轮询 → 混合工作/普通执行，不是纯等待
+    }
+    return null // job_list、memo_write 等其他工具 → 混合工作，不算无事可做
+  }
+  return waitedJobId === null ? { jobId: null } : { jobId: waitedJobId }
 }
 
 /**
