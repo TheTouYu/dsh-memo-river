@@ -44,6 +44,7 @@
 
 ## 运维件
 
+- **召回报 `503 Loading model` / `embed-timeout`**：记忆通道本身可能不可用，先读 [冷启动与超时排障](docs/LOCAL-EMBED.md#冷启动与超时不用记忆检索也能排障)。多桶同报先查共享端点，`/health` 正常后还要测真实向量；勿反复补发、清库或盲目加超时。改嵌入重试与提示后，编译并跑 `node scripts/probe-embed-loading.mjs` 和 `node scripts/acceptance-queryfield.mjs`。
 - `scripts/reimport-orphans.mjs <workspace-cwd>`：桶 dailynote/*.md 与库 files 行比对，孤儿走 writeDiaryCore 全管线重灌。**必须 `env -u MEMO_NATIVE_KERNEL`**（防继承服务 env）；内置 reimpl 旧内核拒跑闸。
 - schema 变更：`src/schema.ts` 53 条幂等 DDL，源参考 VCPToolBox classroom-flow；`scripts/gen-schema.mjs` 再生。
 - 嵌入：api.relayrouter.ai 需代理（TAG_EMBED_PROXY=7890 三处兜底）；embed 失败写入 NULL 向量+告警（不阻断）。
@@ -58,4 +59,3 @@
   - 空壳清理：`node scripts/clean-junk-buckets.mjs`（缺省 dry-run；`--apply` 真删；判据 = 无库 + 无 dailynote + mtime 早于 `--min-age`，缺省 30 分钟）。历史上跑出来的空壳已清（204 个，柜子 321 → 118 桶）。
   - **夹具桶归档**：`node scripts/clean-test-buckets.mjs`（缺省 dry-run；`--apply` 归档 → `~/memo-river-archive-test-buckets/`，**只归档不删除**）；四条判据 R1 `workspace.json.bucket` 含「测试」/ R2 `dailynote` 全为 `*测试*` / R3 孤儿抽屉（无 `workspace.json` 也无 `dailynote`，过 `--min-age` 年龄闸）/ R4 `workspace.json.cwd` 含 `/.selftest/`。⚠️ **它与空壳清理互不覆盖**：`clean-junk-buckets` 要求「无库」、旧归档器要求「有 dailynote」，**有库无 dailynote** 的夹具桶两头漏——2026-10-17 清出 97 个（哨兵连报 3 天的 `ALERT memo-river 回潮 8 个测试桶` 只是其中看得见的子集）：柜子 118 → 15 桶、归档 274。入口 `~/.local/bin/memo-clean-test-buckets.sh`（薄转发壳，哨兵 `dsh-sentinel.sh` 第③项调用；告警现自带处置指令与前 10 个桶名）。⚠️ 取证别用 `node:sqlite` 直接开旧桶：readOnly 也会留 `-wal`(0B)/`-shm` 并顶高目录 mtime，把 R3 的年龄闸骗过去（**取证动作本身要进时间线**）。
   - `import-dailynote.mjs` / `reimport-orphans.mjs` 是**故意**对真桶干活的运维件，**不要**给它们加隔离。
-

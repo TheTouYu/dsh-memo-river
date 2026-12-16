@@ -105,6 +105,8 @@ async function checkKernel() {
 
 async function checkEmbed() {
   const url = `${EMBED_URL}/v1/embeddings`
+  // 初装尚未编译时也能独立体检；有产物时复用运行期的故障判据。
+  const { embedFailureHint } = await import('../lib/embed-diagnostics.js').catch(() => ({}))
   const payload = { model: EMBED_MODEL, input: ['维度体检文本'] }
   const t0 = Date.now()
   let res
@@ -117,14 +119,16 @@ async function checkEmbed() {
     })
   } catch (e) {
     const msg = String(e?.cause?.message ?? e?.message ?? e)
-    return fail('嵌入端点', `${url} 不可达：${msg}\n    起服务见 docs/LOCAL-EMBED.md；或设 MEMO_EMBED_URL/KEY/MODEL 指向任意 OpenAI 兼容端点`)
+    const hint = e?.name === 'TimeoutError' && embedFailureHint?.(`embed-timeout: ${msg}`)
+    return fail('嵌入端点', `${url}：${msg}\n    ${hint || '核对 MEMO_EMBED_URL 和服务状态。'} 见 docs/LOCAL-EMBED.md`)
   }
-  const ms = Date.now() - t0
   if (!res.ok) {
-    const body = (await res.text().catch(() => '')).slice(0, 200)
-    return fail('嵌入端点', `${url} HTTP ${res.status}（${body}）\n    检查 MEMO_EMBED_MODEL 是否是该端点认识的模型名`)
+    const body = await res.text().catch(() => '')
+    const hint = embedFailureHint?.(`embed-http-${res.status}: ${body}`) ?? '按状态码核对服务日志、端点配置和模型名。'
+    return fail('嵌入端点', `${url} HTTP ${res.status}（${body.slice(0, 200)}）\n    ${hint} 见 docs/LOCAL-EMBED.md`)
   }
   const json = await res.json().catch(() => null)
+  const ms = Date.now() - t0
   const vec = json?.data?.[0]?.embedding
   if (!Array.isArray(vec)) return fail('嵌入响应', '没有 data[0].embedding（不是 OpenAI /v1/embeddings 形状）')
   if (vec.length !== EMBED_DIM) {

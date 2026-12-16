@@ -10,7 +10,9 @@
  *
  * 命中缓存不重复消耗额度（DESIGN.md §9「嵌入缓存：emb-cache.json」）。
  */
+import { setTimeout as delay } from 'node:timers/promises'
 import { EmbCache } from './emb-cache.js'
+import { embedFailureHint, isModelLoading, LOADING_CONTEXT } from './embed-diagnostics.js'
 import { embedHealth } from './embed-health.js'
 import { estimateTokens } from './runtime.js'
 
@@ -420,7 +422,7 @@ export class EmbedClient {
             `嵌入链路全端点失败：${tried} 都打不通（最后一次错误：${reason}）。` +
             `影响：本次写入会被拒绝、本轮召回会跳过（不是数据损坏——未落库/未注入）。` +
             `缓存里已有的向量不受影响。`,
-          hint: '本地端点：systemctl --user status dsh-embed；curl -s http://127.0.0.1:8099/health；nvidia-smi 看显存。远端端点：检查网络与 key。',
+          hint: embedFailureHint(reason) ?? '检查上列实际端点、服务进程与日志；远端另查网络与 key。',
         })
         throw lastErr
       }
@@ -436,7 +438,7 @@ export class EmbedClient {
             `主嵌入端点 ${primary.apiUrl}（${primary.model}）调用失败：${reason}；` +
             `**已自动回退**到保底端点 ${succeeded.apiUrl}（${succeeded.model}），本次写入/召回按保底端点继续，` +
             `向量已入同一缓存（两端点 cos≈0.99997，排序不受影响）。`,
-          hint: `本地端点排障：systemctl --user status dsh-embed；curl -s ${primary.apiUrl}/health；journalctl --user -u dsh-embed -n 50；nvidia-smi。`,
+          hint: embedFailureHint(reason) ?? `若主端点支持健康检查，先用 curl -s ${primary.apiUrl}/health，再核对请求日志。`,
         })
       }
     }
@@ -464,6 +466,7 @@ export class EmbedClient {
   private async requestBatch(lane: Lane, batch: string[], timeoutMs?: number): Promise<Float32Array[]> {
     const url = `${lane.apiUrl}/v1/embeddings`
     const transport = await ensureTransport(this.options.logger)
+    const signal = AbortSignal.timeout(timeoutMs ?? this.timeoutMs)
     const init: Record<string, unknown> = {
       method: 'POST',
       headers: {
@@ -475,12 +478,21 @@ export class EmbedClient {
         input: batch,
         ...(lane.providerPref ? { provider: lane.providerPref } : {}),
       }),
-      signal: AbortSignal.timeout(timeoutMs ?? this.timeoutMs),
+      signal,
     }
     if (transport.agent) init.dispatcher = transport.agent
     let response: TransportResponse
+    let errorBody = ''
     try {
-      response = await transport.fetch(url, init)
+      // 同一次尝试共用超时信号，退避也计入预算。只在最终失败时记一次跳闸和台账。
+      // 最多等待 250 + 500 + 1000 + 6×2000 ms，避免长超时调用一直占住工作区。
+      for (let retry = 0; ; retry++) {
+        response = await transport.fetch(url, init)
+        if (response.ok) break
+        errorBody = await response.text().catch(() => '')
+        if (retry >= 9 || !isModelLoading(response.status, errorBody)) break
+        await delay(Math.min(250 * 2 ** retry, 2000), undefined, { signal })
+      }
     } catch (e) {
       // 票 01：AbortSignal.timeout 触发的是 DOMException(name='TimeoutError')，一旦被包成
       // 普通 Error，name 就丢了——必须就地分类打标，调用方（recall）才能把 embed-timeout
@@ -490,13 +502,13 @@ export class EmbedClient {
       const err = e as Error & { cause?: unknown }
       const causeMsg = err?.cause ? ` (cause: ${String((err.cause as Error)?.message ?? err.cause)})` : ''
       const msg = `${String(err?.message ?? e)}${causeMsg}`
-      const timedOut = err?.name === 'TimeoutError' || /aborted due to timeout/i.test(msg)
-      this.lastError = `${timedOut ? 'embed-timeout' : 'embed-request-failed'}: ${msg}`
+      const timedOut = signal.aborted || err?.name === 'TimeoutError' || /aborted due to timeout/i.test(msg)
+      const context = timedOut && errorBody ? LOADING_CONTEXT : ''
+      this.lastError = `${timedOut ? 'embed-timeout' : 'embed-request-failed'}: ${msg}${context}`
       throw new Error(this.lastError)
     }
     if (!response.ok) {
-      this.lastError = `embed-http-${response.status}`
-      throw new Error(`${this.lastError}: ${(await response.text().catch(() => '')).slice(0, 200)}`)
+      throw new Error(`embed-http-${response.status}: ${errorBody.slice(0, 200)}`)
     }
     const payload = (await response.json()) as { data?: Array<{ index?: number; embedding?: number[] }> }
     const rows = [...(payload.data ?? [])].sort((a, b) => (a.index ?? 0) - (b.index ?? 0))

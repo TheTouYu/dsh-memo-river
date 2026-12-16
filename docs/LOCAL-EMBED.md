@@ -34,7 +34,7 @@ MEMO_EMBED_DIM=<维度>
 
 1. 下 llama.cpp 的 CUDA 或 CPU 版（build 里的 `llama-server.exe` 与 dll 放同一目录）。
 2. 下 GGUF 模型：`Qwen3-Embedding-0.6B-Q8_0.gguf`（约 609 MB，HF 需要代理）。
-3. 起服务（GPU：`-ngl 99`；纯 CPU 去掉它）：
+3. 起服务（GPU：`-ngl 99`；CPU 推理显式用 `-ngl 0`）：
 
 ```bat
 llama-server.exe -m E:\models\Qwen3-Embedding-0.6B-Q8_0.gguf ^
@@ -81,6 +81,36 @@ Linux 的 bundle 缺省给的是 OpenRouter（需要 `TAG_EMBED_KEY`）；Window
 | `doctor` 报 401/403 | key 不对：`MEMO_EMBED_API_KEY` |
 | 报 404 | URL 带没带 `/v1`：**只写根**，插件自己拼 `/v1/embeddings` |
 | 维度不匹配 | `MEMO_EMBED_DIM` 与模型真实输出不一致（云上 gemini 系常见 3072） |
-| 请求超时 | 本地没起 / 端口不对 / 远端长尾：`embedTimeoutMs` 在 bundle 里 |
+| `503 Loading model` | 端口已通、模型尚未就绪。等加载完成，再用新文本测一次，见下节 |
+| `embed-timeout` | 分开查模型加载、排队和实际推理；`/health` 正常不等于能在预算内返回向量 |
 | 注入总被跳过 | 桶日志 `inject-skip reason=embed-*`；服务日志看 400/500 |
 | 代理不生效 | 只支持 `http_proxy`/`https_proxy`；确认代理是 http 不是 socks |
+
+## 冷启动与超时：不用记忆检索也能排障
+
+**先分清端口可达、模型就绪、请求按时完成三件事。** 多个工作区同时出现 `embed-*`，先核对会话实际使用的预设、环境变量和主备端点。不要因此清缓存、重建桶、换模型或放宽门控。以下命令在仓库根运行。
+
+1. **端口未通**：检查服务进程、监听地址和启动日志。不要把连接失败当成加载中。llama.cpp 可用上面 B 节的 `/health` 和 `/v1/models`；其他兼容端点不一定实现它们。
+2. **HTTP 503**：只有 `error.type=unavailable_error` 且 `error.message=Loading model` 才走加载重试。单次尝试内等待 250、500、1000 毫秒，之后每次 2 秒，最多再等 6 次；请求与等待共用原超时（注入默认 15 秒）。不同端点、写侧外层重试另计。其他 503 查响应原文和服务日志，不按冷启动处理。
+3. **健康检查通过仍超时**：运行 `node scripts/doctor.mjs`。它按当前 shell 的 `MEMO_EMBED_*` 直测主端点一次，不经过插件缓存、重试或保底。核对模型、维度和耗时。体检超时为 20 秒，短文本通过不代表真实查询能在 15 秒内完成。用未缓存的代表性文本查一次 `memo_recall`；按任务 ID 对照服务端的接收、开始、取消和释放时间。若取消后仍运行，先查积压、CPU 和磁盘读取，不要连续补发。
+4. **确认恢复**：主动召回返回候选且 `fallbackReason=none` 后，在有相关记忆的会话验证自动注入；`gate-below-threshold`、`identical-selection` 和 `empty-corpus` 另查，不是通道失败。若仍异常，核对运行中的宿主是否已重新加载编译产物。
+
+### 何时试预加载
+
+内存充足、怀疑推理期间按需读盘时，先检查 `llama-server --help` 是否支持 `--load-mode none --lazy-mode off`。**同一可执行文件、同一模型、同样的池化和批次**，只在另一回环端口试这两个选项。它会提前读取权重，可能增加启动时间和内存占用，不保证解决所有超时。
+
+- 分开记录进程启动到首个有效向量的耗时，以及就绪后至少 10 个同等长度新请求的 p50/p90。维度相同还不够，要对相同输入逐条比较向量余弦与召回排序；有偏移先排除换引擎、量化或批次差异。
+- 通过后备份实际启动脚本，只追加已验证的参数。服务重启后复测；不兼容、内存不足或效果变差就还原备份并重启该服务。插件代码另需重新编译并在宿主重载后生效。不要为测试直接重启生产实例。
+- **2026-12-16 对照**：一次异常启动中加载约 368 秒，随后一条 317 token 请求约 202 秒才释放。两者都超过注入预算，不能靠重试掩盖。原引擎隔离测试首个健康请求为 503，约 4.2 秒取得首个向量，3 条对照余弦均为 1；换成同版本另一构建时，首条仅 0.999755。不同负载下的单次启动不能证明提速倍数或认定磁盘为唯一原因。
+
+### 离线回归
+
+已安装构建依赖后执行；测试只用回环 HTTP 桩和临时目录，不需要运行中的模型：
+
+```bash
+node node_modules/typescript/lib/tsc.js -p .
+node scripts/probe-embed-loading.mjs
+node scripts/acceptance-queryfield.mjs
+```
+
+前者验证加载恢复、预算耗尽、其他错误、保底、故障通知和体检。后者验证通知不污染下一轮查询。端点尚不可用时，直接读本文，不依赖 `memo_recall` 查故障处理办法。

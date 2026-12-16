@@ -10,6 +10,7 @@
  * 本文件里出现的所有字面量都是**编译期常量**；动态值只从 RecallOutcome 来。
  */
 import type { PendingQueueStats } from './drafts.js'
+import { embedFailureHint } from './embed-diagnostics.js'
 import type { RecallCandidate, RecallOutcome } from './recall.js'
 import { proseText } from './runtime.js'
 
@@ -156,11 +157,13 @@ export function renderSkipNotice(outcome: RecallOutcome, bucket: string): string
  * 文本必须短（每轮都占上下文），且**不得含 BLOCK_CLOSE**（验收 #1 靠它定位注入块）。
  */
 export function renderRecallNotice(reason: string, bucket: string, streak: number): string {
+  const hint = embedFailureHint(reason)
   return (
     `[memo-river·召回未生效] 记忆插件通知，非新任务：本轮自动召回失败（${reason}），` +
     `桶=${bucket} 的记忆没有注入（本会话连续失败 ${streak} 次）。\n` +
-    `这是**通道故障**，不代表桶里没有：需要过往结论时用 memo_recall 定向检索（folder 可指定桶）——` +
-    `若主动检索报同样的通道错误，那是端点故障，等恢复后重试即可，别反复重试。`
+    `这是**通道故障**，不代表桶里没有。` +
+    (hint ? `${hint}恢复后按需用 memo_recall 补查（folder 可指定桶）。` :
+      `需要过往结论时用 memo_recall 定向检索（folder 可指定桶）；若同样失败，等恢复后再查，别反复重试。`)
   )
 }
 
