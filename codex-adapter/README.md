@@ -54,7 +54,9 @@ node codex-adapter/install.mjs --package E:\packages\memo-river-codex-build1
 }
 ```
 
-Git 工作树先解析主仓库，目录别名与 Windows 大小写使用规范路径匹配。已有 `workspace.json` 的原始 cwd 决定原桶身份。多个已有桶匹配同一项目时，通知会列出候选并要求配置 `projectBuckets`。空项目在第一次成功写入时建立桶。各工具保留既有 `folder`、`bucket` 参数，跨桶时可用桶哈希消歧。
+显式配置的 `projectBuckets` 对整个主仓库及其工作树生效，优先于自动匹配。若主仓库和子工程要分别使用已有桶，请保留自动匹配。
+
+自动匹配按 Git 工作树内的相对路径选择最近的已有桶。例如根目录和 `workspace/tetris` 各有一个桶时，`workspace/tetris/src` 归子工程，`workspace/tetris-old` 和其他无独立桶的目录归根目录。链接工作树的相同相对路径沿用这一规则。目录别名与 Windows 大小写使用规范路径匹配，保留 `workspace.json` 的原始 cwd。若同一层仍有多个候选，适配器会报歧义并列出候选。空项目在第一次成功写入时建立桶。各工具保留既有 `folder`、`bucket` 参数，跨桶时可用桶哈希消歧。
 
 ## 使用与生命周期
 

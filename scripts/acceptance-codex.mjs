@@ -267,6 +267,21 @@ try {
   check('worktree maps to its main project', pathKey(resolveProject(worktree).projectRoot) === pathKey(repo));
   const worktreeWs = acquireWorkspace(worktree, runtime.config);
   check('an existing worktree bucket is reused from the main project', resolveProject(repo).entry.hash === worktreeWs.paths.hash);
+  const sub = join(repo, 'workspace', 'tetris');
+  const linkedSub = join(worktree, 'workspace', 'tetris');
+  const sibling = join(repo, 'workspace', 'tetris-old');
+  for (const dir of [sub, linkedSub, sibling]) mkdirSync(join(dir, 'src'), { recursive: true });
+  const subWs = acquireWorkspace(sub, runtime.config);
+  check('nested workspace uses its own bucket', resolveProject(sub).entry.hash === subWs.paths.hash);
+  check('nested descendants share the nearest bucket across worktrees',
+    [sub, linkedSub].every((dir) => resolveProject(join(dir, 'src')).entry.hash === subWs.paths.hash));
+  check('parent and prefix sibling stay in the root bucket',
+    [repo, worktree, sibling].every((dir) => resolveProject(dir).entry.hash === worktreeWs.paths.hash));
+  check('explicit project override still takes precedence over a nested bucket',
+    resolveProject(sub, { projectBuckets: { [pathKey(repo)]: worktreeWs.paths.hash } }).entry.hash === worktreeWs.paths.hash);
+  check('hook and MCP agree on the nested session bucket',
+    (await hook('SessionStart', 'nested', 'nested-1', { cwd: linkedSub })).hookSpecificOutput.additionalContext.includes(JSON.stringify(sub)) &&
+    text(await call('memo_buckets', { cwd: sub }, 'nested')).includes(subWs.paths.hash));
   if (process.platform === 'win32') check('Windows path case maps to the existing bucket', resolveProject(cwd.toUpperCase()).entry.hash === ws.paths.hash);
   await runtime.queue;
   const savedTurn = getSession('codex:passive-reader').lastTurn;

@@ -10,17 +10,44 @@ export function pathKey(path) {
   return process.platform === 'win32' ? full.toLowerCase() : full;
 }
 
-export function projectRoot(cwd) {
+function projectLayout(cwd) {
   if (typeof cwd !== 'string' || !isAbsolute(cwd) || !existsSync(cwd)) throw new Error('cwd must be an existing absolute project directory');
   try {
     const worktrees = execFileSync('git', ['-C', cwd, 'worktree', 'list', '--porcelain', '-z'],
       { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-    const main = worktrees.split('\0').find((field) => field.startsWith('worktree '))?.slice(9);
-    if (!main || !isAbsolute(main)) throw new Error('Git did not return a main worktree');
-    return realpathSync.native(main);
+    const paths = worktrees.split('\0').filter((field) => field.startsWith('worktree ')).map((field) => field.slice(9));
+    if (!paths[0] || !isAbsolute(paths[0])) throw new Error('Git did not return a main worktree');
+    return { root: realpathSync.native(paths[0]), trees: paths.filter(existsSync).map(pathKey).sort((a, b) => b.length - a.length) };
   } catch {
-    return realpathSync.native(cwd);
+    return { root: realpathSync.native(cwd), trees: [pathKey(cwd)] };
   }
+}
+
+export function projectRoot(cwd) {
+  return projectLayout(cwd).root;
+}
+
+// Compare paths relative to their own worktrees. A linked tree may itself
+// live inside the main tree, so strip the longest matching root first.
+function nearestBuckets(cwd, trees, buckets) {
+  function suffix(dir) {
+    const path = pathKey(dir);
+    const tree = trees.find((base) => path === base || path.startsWith(base + '/'));
+    return tree === undefined ? null : path.slice(tree.length);
+  }
+  const current = suffix(cwd);
+  if (current === null) throw new Error('Git did not list the current worktree');
+  const matches = [];
+  let best = -1;
+  for (const bucket of buckets) {
+    if (!bucket.cwd || !existsSync(bucket.cwd)) continue;
+    const scope = suffix(bucket.cwd);
+    if (scope === null || scope.length < best || (current !== scope && !current.startsWith(scope + '/'))) continue;
+    if (scope.length > best) matches.length = 0;
+    best = scope.length;
+    matches.push(bucket);
+  }
+  return matches;
 }
 
 export function existingBuckets() {
@@ -35,14 +62,13 @@ export function existingBuckets() {
 }
 
 export function resolveProject(cwd, options = {}) {
-  const root = projectRoot(cwd);
+  const { root, trees } = projectLayout(cwd);
   const key = pathKey(root);
   const buckets = existingBuckets();
   const explicit = options.projectBuckets?.[key];
   const matches = explicit
     ? buckets.filter((b) => b.hash === explicit || b.bucket === explicit)
-    : buckets.filter((b) => b.cwd && (pathKey(b.cwd) === key ||
-      (existsSync(b.cwd) && pathKey(projectRoot(b.cwd)) === key)));
+    : nearestBuckets(cwd, trees, buckets);
   if (matches.length > 1) throw new Error(`Ambiguous project memory bucket: ${matches.map((b) => `${b.bucket} (${b.hash})`).join(', ')}. Set projectBuckets[${JSON.stringify(key)}] to its hash.`);
   if (explicit && matches.length === 0) throw new Error(`Configured project bucket does not exist: ${explicit}`);
   return { projectRoot: root, cwd: matches[0]?.cwd || root, entry: matches[0] || null };
