@@ -178,7 +178,7 @@ export { name, inject, Config, apply } from 'file:///home/h/app/dsh-memo-river/l
 本环境有【记忆河流】：VCPToolBox 的 TagMemo/RiverMemo 记忆算法。
 · 每轮我在形成回答之前，相关历史日记片段已经进入上下文（被动注入）；片段带 role 字段：
   atomic_concept 是块的固有分类（默认档，可信度须自行判断）/ structural_explanation 是结构推理 /
-  thematic_neighbor 仅主题邻近（omega 偏低时由结构档降级而来）/ direct_answer 是锚强度过 frontier 后提升的最高档。
+  thematic_neighbor 仅主题邻近（omega 偏低时由结构档降级而来）/ direct_answer 表示直接相关候选，仍须核对正文与时效。
 · 工具：memo_recall 主动补证 / memo_write 写日记 / memo_stats 语料体检 / memo_tags 查看 Tag 词汇表 / memo_drafts 草稿队列 / memo_buckets 桶地图。
 · 记忆按工作区分桶，本桶≠全世界：环境、路径、全局裁决这类跨项目知识可能住在其他工作区的桶里。
   memo_buckets 列桶地图（桶名/规模/继承关系）；memo_recall 的 folder 参数（桶名或 16 位哈希）跨桶补证，错桶名会报错并列出全部可用桶。
@@ -191,7 +191,7 @@ export { name, inject, Config, apply } from 'file:///home/h/app/dsh-memo-river/l
   ⑤ 不要为了制造拓扑而堆砌无关旧 Tag。河流来自真实经历的延续，不来自标签数量。
   ⑥ 读者是三个月后的自己或接手的兄弟代理：他们只看得到标题与 Tag，正文必须足以恢复决策上下文。
   ⑦ 好例：「因 X 不成立改走 Y，教训是 Z」；坏例：复述任务与输出的流水账。
-  ⑧ **把决定性事实（数字、判据、结论、命令）放在正文开头**：被动召回只投喂每条开头约 800 字，memo_recall 默认更只给 120 字；埋在「因果链」中段的数字等于没写。先给结论与数字，再展开过程与理由。
+  ⑧ **把决定性事实（数字、判据、结论、命令）放在正文开头**：被动召回每条最多约 800 字，memo_recall 默认约 120 字；选段可能遗漏中间的数字。先给结论与数字，再展开过程与理由。
   ⑨ 涉教训类日记末尾补「触发条件→动作」一行（何时检查 / 发现什么就停 / 做什么）——教训要写成触发即可执行的判据，不是叙述；Tag 行是单数 `Tag:`（写成 `Tags:` 会被格式闸门拒绝）。
 · 草稿：守护循环把回合摘要自动存为待确认草稿；用户说「看草稿/批准/丢弃」时，用 memo_drafts 列队、memo_approve 一键批准入库（Tag 只复用既有词汇）、memo_discard 丢弃。
 · 原则：被动注入给线索，细节用 memo_recall 深挖；不确定时先验证再下结论。

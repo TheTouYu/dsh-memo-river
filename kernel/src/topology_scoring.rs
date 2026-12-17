@@ -1,31 +1,14 @@
-//! topology_scoring —— P3.5/P3.6：RiverMemo 读出心脏，对齐上游 9aa1f67
-//! conservative-topology-v2.5-confidence-rrf（评分方程换代 + 虫洞 RRF）。
-//!
-//! 规格来源 = kernel/docs/reverse-conservative-v2.5.md（396 行契约）+
-//! 上游 rust-vexus-lite/src/rivermemo_topology_v3.rs（9aa1f67，3891 行）逐段对照。
-//! 方程：S = clip[0,1](B + P + G + A) 四项独立记账——
-//!   B = 基础分（query 余弦）+ 场共振封顶增益（≤0.03，先 min 后乘 support）；
-//!   P = 路径证据（不乘 Ω），G = 图证据（乘 Ω^γ），P+G ≤ C_T=0.08 共享预算；
-//!   A = 锚绝对激活奖励（smoothstep，上限 C_A=0.10），与同伴无关。
-//! 批级同伴创新奖励取消（retiredControls 11 项回执）。
-//! 虫洞：严格全局准入（双标签双文件 + 第三标签桥 + 异校验和）→
-//! explanation-weighted RRF 融合（K=60），无正贡献时基线位级不动。
-//!
-//! 与上游的刻意差异（均不进判据面）：
-//! - 不移植 CosineCache（位级等价的纯缓存，直接调 cosine）；
-//! - observation 恢复不预填 TagVectorPool、无 database_generation 陈旧检查
-//!   （壳 MemoQueryObservation 无这两个字段；池向量与 DB 同源，数值等价）。
-
+// Adapted from lioensky/VCPToolBox 08d0477 (CC BY-NC-SA 4.0). See ../UPSTREAM.md.
 use crate::memo_vector_pool::{ensure_tag_vectors_loaded, TagVectorPool};
 use crate::rivermemo_topology_v3::{
-    clamp01, load_artifact_from_runtime, positive, MemoRuntime, NativeArtifact,
+    clamp01, load_artifact_from_runtime, positive, MemoRuntime, NativeArtifact, QueryCalibration,
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -33,9 +16,13 @@ use std::time::{Duration, Instant};
 
 #[path = "rivermemo_wormhole.rs"]
 mod wormhole;
+#[path = "rivermemo_chart_rotation.rs"]
+mod chart_rotation;
+#[path = "rivermemo_route_omega.rs"]
+mod route_omega;
 
 const RESULT_SCHEMA: &str = "rivermemo-topology-v3-native-result-v1";
-const ALGORITHM_VERSION: &str = "rivermemo.conservative-topology-v2.5-confidence-rrf";
+const ALGORITHM_VERSION: &str = "rivermemo.topological-transport-omega-v6.1";
 
 fn open_readonly(path: &str) -> std::result::Result<Connection, String> {
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -85,8 +72,110 @@ fn squared_norm(vector: &[f32]) -> f64 {
     total
 }
 
+fn cosine_with_norms(left: &[f32], left_norm: f64, right: &[f32], right_norm: f64) -> f64 {
+    if left.len() != right.len() || left.is_empty() {
+        return 0.0;
+    }
+    let mut dot = 0.0;
+    for index in 0..left.len() {
+        dot += left[index] as f64 * right[index] as f64;
+    }
+    cosine_from_parts(dot, left_norm, right_norm)
+}
+
+/// Upper bound on the river/seed x candidate Tag table (32 MiB of f64).
+const MAX_TAG_PAIR_COSINES: usize = 1 << 22;
+
+/// Request-level cosine cache for the candidate readout. The same
+/// (river or seed Tag, candidate Tag) pair recurs across candidates and chunks
+/// of one file; every cached value is the raw `cosine` of the same two pool
+/// vectors, so a lookup equals recomputation bit for bit. Misses recompute.
+struct CosineCache {
+    columns: HashMap<i64, usize>,
+    column_norms: Vec<f64>,
+    rows: HashMap<i64, usize>,
+    row_norms: Vec<f64>,
+    /// `cosine(river or seed Tag, candidate Tag)`, absent above the size bound.
+    tag_pairs: Option<Vec<Vec<f64>>>,
+    /// `cosine(query vector, candidate Tag)`; the query is not a Tag.
+    query_tags: Vec<f64>,
+}
+
+impl CosineCache {
+    fn build(
+        curves: &[Curve],
+        query: &[f32],
+        row_ids: impl IntoIterator<Item = i64>,
+        vectors: &TagVectorPool,
+    ) -> Self {
+        let mut columns = HashMap::new();
+        let mut column_vectors: Vec<Arc<[f32]>> = Vec::new();
+        for tag in curves.iter().flat_map(|curve| &curve.tags) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = columns.entry(tag.id) {
+                entry.insert(column_vectors.len());
+                column_vectors.push(tag.vector.clone());
+            }
+        }
+        let mut rows = HashMap::new();
+        let mut row_vectors: Vec<Arc<[f32]>> = Vec::new();
+        for id in row_ids {
+            let Some(vector) = vectors.get(&id) else { continue };
+            if let std::collections::hash_map::Entry::Vacant(entry) = rows.entry(id) {
+                entry.insert(row_vectors.len());
+                row_vectors.push(vector.clone());
+            }
+        }
+        let column_norms: Vec<f64> = column_vectors.par_iter().map(|v| squared_norm(v)).collect();
+        let row_norms: Vec<f64> = row_vectors.iter().map(|v| squared_norm(v)).collect();
+        let query_norm = squared_norm(query);
+        let query_tags = column_vectors
+            .par_iter()
+            .zip(column_norms.par_iter())
+            .map(|(column, norm)| cosine_with_norms(query, query_norm, column, *norm))
+            .collect::<Vec<f64>>();
+        let tag_pairs = (row_vectors.len().saturating_mul(column_vectors.len())
+            <= MAX_TAG_PAIR_COSINES)
+            .then(|| {
+                row_vectors
+                    .par_iter()
+                    .zip(row_norms.par_iter())
+                    .map(|(row, row_norm)| {
+                        column_vectors
+                            .iter()
+                            .zip(&column_norms)
+                            .map(|(column, norm)| cosine_with_norms(row, *row_norm, column, *norm))
+                            .collect::<Vec<f64>>()
+                    })
+                    .collect::<Vec<Vec<f64>>>()
+            });
+        Self { columns, column_norms, rows, row_norms, tag_pairs, query_tags }
+    }
+
+    /// Same value as `cosine(left_vector, &tag.vector)`, where `left_vector`
+    /// is the pool vector of `left_id`.
+    fn tag_pair(&self, left_id: i64, left_vector: &[f32], tag: &TagData) -> f64 {
+        match (self.rows.get(&left_id), self.columns.get(&tag.id)) {
+            (Some(&row), Some(&column)) => match &self.tag_pairs {
+                Some(table) => table[row][column],
+                None => cosine_with_norms(
+                    left_vector, self.row_norms[row], &tag.vector, self.column_norms[column],
+                ),
+            },
+            _ => cosine(left_vector, &tag.vector),
+        }
+    }
+
+    /// Same value as `cosine(query, &tag.vector)` for the request query vector.
+    fn query_tag(&self, query: &[f32], tag: &TagData) -> f64 {
+        match self.columns.get(&tag.id) {
+            Some(&column) => self.query_tags[column],
+            None => cosine(query, &tag.vector),
+        }
+    }
+}
+
 fn decode_vector(bytes: &[u8], dimension: usize) -> Option<Vec<f32>> {
-    if bytes.len() != dimension * std::mem::size_of::<f32>() {
+    if bytes.len() != dimension * 4 {
         return None;
     }
     Some(
@@ -130,6 +219,8 @@ struct NativeInput {
     #[serde(default)]
     candidates: Vec<CandidateInput>,
     query_state: QueryStateInput,
+    #[serde(default)]
+    calibration: QueryCalibration,
     #[serde(default)]
     allowed_file_ids: Option<Vec<i64>>,
     #[serde(default)]
@@ -228,6 +319,7 @@ struct SourceProvenance {
 #[derive(Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 struct NativeConfig {
+    warped_chunks: bool,
     query_k: usize,
     denoised_k: usize,
     local_field_k: usize,
@@ -281,6 +373,7 @@ struct NativeConfig {
 impl Default for NativeConfig {
     fn default() -> Self {
         Self {
+            warped_chunks: false,
             query_k: 100,
             denoised_k: 100,
             local_field_k: 100,
@@ -723,97 +816,75 @@ fn evaluate_path(
         let mut best_quality = 0.0;
         let mut best_relation = None;
         for span in 1..=2 {
-            let Some(next) = curve.tags.get(start + span) else { continue; };
-            let current = &curve.tags[start];
-            let relation = (current.id.min(next.id), current.id.max(next.id));
-            if current.id == next.id || used_relations.contains(&relation) {
-                continue;
-            }
-            let local_potential = (workspace.local.get(&current.id).copied().unwrap_or(0.0)
-                * workspace.local.get(&next.id).copied().unwrap_or(0.0))
-            .sqrt();
-            let transfer_potential = (workspace.transfer.get(&current.id).copied().unwrap_or(0.0)
-                * workspace.transfer.get(&next.id).copied().unwrap_or(0.0))
-            .sqrt();
-            let forward = artifact.edge_weight(current.id, next.id);
-            let reverse = artifact.edge_weight(next.id, current.id);
-            let direction = if forward + reverse > 0.0 {
-                clamp01(forward / (forward + reverse))
-            } else {
-                clamp01(config.direction_floor)
-            };
-            let semantic_continuity = clamp01((cosine(&current.vector, &next.vector) + 1.0) / 2.0);
-            let field_continuity = (local_potential.max(transfer_potential)
-                * workspace
-                    .local
-                    .get(&next.id)
-                    .copied()
-                    .unwrap_or(0.0)
-                    .max(workspace.transfer.get(&next.id).copied().unwrap_or(0.0)))
-            .sqrt();
-            let continuity = clamp01(0.5 * semantic_continuity + 0.5 * field_continuity);
-            let local_supported = workspace.local_domain.contains(&current.id)
-                && workspace.local_domain.contains(&next.id);
-            let transfer_supported = workspace.transfer_domain.contains(&current.id)
-                && workspace.transfer_domain.contains(&next.id);
-            let supported = (local_supported || transfer_supported)
-                && (forward > 0.0 || reverse > 0.0);
-            let weight_total = (config.local_weight + config.transfer_weight).max(1e-12);
-            let potential = (config.local_weight * local_potential
-                + config.transfer_weight * transfer_potential)
-                / weight_total;
-            let active_forward = workspace
-                .active_edges
-                .get(&(current.id, next.id))
+        let Some(next) = curve.tags.get(start + span) else { continue; };
+        let current = &curve.tags[start];
+        let relation = (current.id.min(next.id), current.id.max(next.id));
+        if current.id == next.id || used_relations.contains(&relation) { continue; }
+        let local_potential = (workspace.local.get(&current.id).copied().unwrap_or(0.0)
+            * workspace.local.get(&next.id).copied().unwrap_or(0.0))
+        .sqrt();
+        let transfer_potential = (workspace.transfer.get(&current.id).copied().unwrap_or(0.0)
+            * workspace.transfer.get(&next.id).copied().unwrap_or(0.0))
+        .sqrt();
+        let forward = artifact.edge_weight(current.id, next.id);
+        let reverse = artifact.edge_weight(next.id, current.id);
+        let direction = if forward + reverse > 0.0 {
+            clamp01(forward / (forward + reverse))
+        } else {
+            clamp01(config.direction_floor)
+        };
+        let semantic_continuity = clamp01((cosine(&current.vector, &next.vector) + 1.0) / 2.0);
+        let field_continuity = (local_potential.max(transfer_potential)
+            * workspace
+                .local
+                .get(&next.id)
                 .copied()
-                .unwrap_or(0.0);
-            let active_reverse = workspace
-                .active_edges
-                .get(&(next.id, current.id))
-                .copied()
-                .unwrap_or(0.0);
-            let active = active_forward.max(active_reverse);
-            // Global-only support remains a weak fallback. Active flow is evidence,
-            // not an independent additive reward for the same relation.
-            let activity_gain = 0.5 + 0.5 * active.sqrt();
-            let span_gain = if span == 2 { 0.7 } else { 1.0 };
-            let quality = if supported {
-                clamp01(
-                    potential
-                        * (if active > 0.0 {
-                            clamp01(active_forward / (active_forward + active_reverse).max(1e-12))
-                        } else {
-                            direction
-                        })
-                        .max(config.direction_floor)
-                        .sqrt()
-                        * continuity.max(0.0).sqrt()
-                        * activity_gain
-                        * span_gain,
-                )
-            } else {
-                0.0
-            };
-            if quality > best_quality {
-                best_quality = quality;
-                best_relation = Some(relation);
-                best.supported_segments = usize::from(supported);
-                best.active_segments = usize::from(active > 0.0);
-                best.skip_segments = usize::from(span == 2);
-                best.transfer_segments = usize::from(
-                    supported
-                        && transfer_supported
-                        && (!local_supported || transfer_potential > local_potential),
-                );
-                best.mean_direction = direction;
-                best.mean_continuity = continuity;
-                best.mean_local_potential = local_potential;
-                best.mean_transfer_potential = transfer_potential;
-            }
+                .unwrap_or(0.0)
+                .max(workspace.transfer.get(&next.id).copied().unwrap_or(0.0)))
+        .sqrt();
+        let continuity = clamp01(0.5 * semantic_continuity + 0.5 * field_continuity);
+        let local_supported = workspace.local_domain.contains(&current.id)
+            && workspace.local_domain.contains(&next.id);
+        let transfer_supported = workspace.transfer_domain.contains(&current.id)
+            && workspace.transfer_domain.contains(&next.id);
+        let supported = (local_supported || transfer_supported) && (forward > 0.0 || reverse > 0.0);
+        let weight_total = (config.local_weight + config.transfer_weight).max(1e-12);
+        let potential = (config.local_weight * local_potential
+            + config.transfer_weight * transfer_potential)
+            / weight_total;
+        let active_forward = workspace.active_edges.get(&(current.id, next.id)).copied().unwrap_or(0.0);
+        let active_reverse = workspace.active_edges.get(&(next.id, current.id)).copied().unwrap_or(0.0);
+        let active = active_forward.max(active_reverse);
+        // Global-only support remains a weak fallback. Active flow is evidence,
+        // not an independent additive reward for the same relation.
+        let activity_gain = 0.5 + 0.5 * active.sqrt();
+        let span_gain = if span == 2 { 0.7 } else { 1.0 };
+        let quality = if supported {
+            clamp01(
+                potential
+                    * (if active > 0.0 {
+                        clamp01(active_forward / (active_forward + active_reverse).max(1e-12))
+                    } else { direction }).max(config.direction_floor).sqrt()
+                    * continuity.max(0.0).sqrt() * activity_gain * span_gain,
+            )
+        } else {
+            0.0
+        };
+        if quality > best_quality {
+            best_quality = quality;
+            best_relation = Some(relation);
+            best.supported_segments = usize::from(supported);
+            best.active_segments = usize::from(active > 0.0);
+            best.skip_segments = usize::from(span == 2);
+            best.transfer_segments = usize::from(supported && transfer_supported
+                && (!local_supported || transfer_potential > local_potential));
+            best.mean_direction = direction;
+            best.mean_continuity = continuity;
+            best.mean_local_potential = local_potential;
+            best.mean_transfer_potential = transfer_potential;
         }
-        if let Some(relation) = best_relation {
-            used_relations.insert(relation);
         }
+        if let Some(relation) = best_relation { used_relations.insert(relation); }
         output.segment_count += 1;
         output.supported_segments += best.supported_segments;
         output.active_segments += best.active_segments;
@@ -912,55 +983,118 @@ fn support_density(supported: f64, total: usize) -> f64 {
 fn branch_coverage(topology: &TopologyOutput, mode: &str) -> f64 {
     let nodes = clamp01(topology.matched_node_coverage / 0.35);
     let edges = clamp01(topology.matched_edge_coverage / 0.20);
-    if mode == "atomic" {
-        nodes
-    } else if topology.matched_edges == 0 {
-        0.35 * nodes
-    } else {
-        0.70 * edges + 0.30 * nodes
-    }
+    if mode == "atomic" { nodes }
+    else if topology.matched_edges == 0 { 0.35 * nodes }
+    else { 0.70 * edges + 0.30 * nodes }
 }
 
 fn precision_grounding(topology: &TopologyOutput) -> f64 {
     if topology.exact_matched_nodes == 0 && topology.strongest_node_match_quality < 0.65 {
         0.65
-    } else {
-        1.0
-    }
+    } else { 1.0 }
 }
 
 /// Coverage, closure and alignment enter confidence once. The legacy
 /// reliability still describes raw full-river coverage but is not multiplied in.
 fn branch_confidence(topology: &TopologyOutput, mode: &str) -> f64 {
-    clamp01(
-        branch_coverage(topology, mode)
-            * clamp01(topology.mean_closure)
-            * clamp01(topology.node_alignment_score),
-    )
-    .sqrt()
+    clamp01(branch_coverage(topology, mode) * clamp01(topology.mean_closure)
+        * clamp01(topology.node_alignment_score)).sqrt()
 }
 
-/// Query cosine is the floor; fields only contribute bounded positive surplus.
+#[derive(Clone, Default)]
+struct GenusEvidence {
+    // The weakest parent affinity determines the conjunction.
+    limiting: Option<(i64, f64, Option<(usize, f64)>, f64)>,
+    missing_parent: Option<i64>,
+    exact_focus_target: Option<i64>,
+}
+
+// A single parent keeps this experiment from overriding a multi-parent
+// conjunction. Only observed, active 0 -> 1 ordinary edges are eligible.
+fn exact_focus_targets(input: &NativeInput, active: &HashMap<(i64, i64), f64>) -> HashSet<i64> {
+    let mut targets = HashSet::new();
+    let Some(focus) = input.calibration.exact_focus_id else { return targets };
+    let state = &input.query_state;
+    if input.calibration.superseded_ids.len() != 1 || input.calibration.differentia_confidence <= 0.0
+        || !state.river_nodes.iter().any(|n| n.id == focus && n.hop == 0 && n.energy > 0.0)
+        || !state.field_provenance.iter().any(|p| p.id == focus && p.hop == 0
+            && matches!(p.source_type.as_str(), "lexical_seed" | "core")) {
+        return targets;
+    }
+    let first_hop: HashSet<_> = state.river_nodes.iter().filter(|n| n.hop == 1)
+        .map(|n| n.id).collect();
+    for edge in &state.river_edges {
+        if edge.source_id == focus && !edge.immediate_return && !edge.wormhole && edge.flow > 0.0
+            && first_hop.contains(&edge.target_id) && active.contains_key(&(focus, edge.target_id)) {
+            targets.insert(edge.target_id);
+        }
+    }
+    targets
+}
+
+fn genus_evidence(curve: &Curve, input: &NativeInput, vectors: &TagVectorPool,
+    cosines: &CosineCache) -> GenusEvidence {
+    let mut result = GenusEvidence::default();
+    let calibration = &input.calibration;
+    if calibration.differentia_confidence <= 0.0 || calibration.differentia_vector.is_empty()
+        || calibration.differentia_vector.len() != input.query.vector.len() { return result; }
+    for &id in &calibration.superseded_ids {
+        let Some(parent) = vectors.get(&id) else {
+            // Legacy callers may not carry the pipeline pool. Never fetch for this gate.
+            return GenusEvidence { missing_parent: Some(id), ..Default::default() };
+        };
+        let body = cosine(parent, &curve.chunk_vector);
+        let best = curve.tags.iter().enumerate().map(|(i, tag)| {
+            (i, if tag.id == id { 1.0 } else { cosines.tag_pair(id, parent, tag) })
+        }).max_by(|a,b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
+        let affinity = best.map_or(body, |(_, sim)| body.max(sim));
+        if result.limiting.as_ref().is_none_or(|old| affinity < old.3) {
+            result.limiting = Some((id, body, best, affinity));
+        }
+    }
+    result
+}
+
+impl GenusEvidence {
+    fn base_gate(&self) -> f64 {
+        self.limiting.as_ref().map_or(1.0, |p| clamp01((p.3 - 0.50) / 0.22))
+    }
+
+    fn gate(&self) -> f64 {
+        if self.exact_focus_target.is_some() { 1.0 } else { self.base_gate() }
+    }
+}
+
+#[cfg(test)]
 fn field_resonance(curve: &Curve, input: &NativeInput, support: f64) -> (f64, f64, f64) {
+    gated_field_resonance(curve, input, support, &GenusEvidence::default(), curve.query_score)
+}
+
+fn gated_field_resonance(curve: &Curve, input: &NativeInput, support: f64,
+    genus: &GenusEvidence, measured_query: f64) -> (f64, f64, f64) {
     let local = if input.local_vector.iter().all(|v| v.is_finite())
         && squared_norm(&input.local_vector) > 1e-12 {
         positive(input.config.pure_local_weight)
-    } else {
-        0.0
-    };
+    } else { 0.0 };
     let transfer = if input.transfer_vector.iter().all(|v| v.is_finite())
         && squared_norm(&input.transfer_vector) > 1e-12 {
         positive(input.config.pure_transfer_weight)
-    } else {
-        0.0
-    };
+    } else { 0.0 };
     let total = local + transfer;
-    let query = clamp01(curve.query_score);
+    let raw_query = clamp01(measured_query);
+    let calibration = &input.calibration;
+    let mixing = if calibration.differentia_vector.len() == input.query.vector.len()
+        && !calibration.differentia_vector.is_empty() && genus.missing_parent.is_none() {
+        0.5 * clamp01(calibration.differentia_confidence)
+    } else { 0.0 };
+    let query = if mixing > 0.0 {
+        (1.0 - mixing) * raw_query + mixing
+            * (genus.gate() * clamp01(cosine(&calibration.differentia_vector, &curve.chunk_vector)))
+    } else { raw_query };
     let field = if total > 1e-12 {
-        clamp01((local * clamp01(curve.local_score) + transfer * clamp01(curve.transfer_score)) / total)
-    } else {
-        query
-    };
+        clamp01((local * clamp01(curve.local_score)
+            + transfer * clamp01(curve.transfer_score)) / total)
+    } else { query };
     let lambda = clamp01(total / (positive(input.config.pure_query_weight) + total).max(1e-12));
     let gain = ((lambda * positive(field - query)).min(0.03) * clamp01(support))
         .min(1.0 - query);
@@ -972,6 +1106,7 @@ fn evaluate_topology(
     input: &NativeInput,
     artifact: &NativeArtifact,
     query_tag_vectors: &TagVectorPool,
+    cosines: &CosineCache,
 ) -> TopologyOutput {
     let mut output = TopologyOutput {
         query_nodes: input.query_state.river_nodes.len(),
@@ -992,63 +1127,36 @@ fn evaluate_topology(
             node.energy
         })
         .max(1e-9);
-        if node_weights.insert(node.id, weight).is_some() {
-            continue;
-        }
+        if node_weights.insert(node.id, weight).is_some() { continue; }
         total_node_weight += weight;
         for (index, tag) in curve.tags.iter().enumerate() {
             let exact = node.id == tag.id;
-            let similarity = if exact {
-                1.0
-            } else {
-                query_tag_vectors
-                    .get(&node.id)
-                    .map(|v| clamp01(cosine(v, &tag.vector)))
-                    .unwrap_or(0.0)
+            let similarity = if exact { 1.0 } else {
+                query_tag_vectors.get(&node.id)
+                    .map(|v| clamp01(cosines.tag_pair(node.id, v, tag))).unwrap_or(0.0)
             };
-            if !exact && similarity <= input.config.semantic_node_threshold {
-                continue;
-            }
-            let normalized = if exact {
-                1.0
-            } else {
-                clamp01(
-                    (similarity - input.config.semantic_node_threshold)
-                        / (1.0 - input.config.semantic_node_threshold).max(1e-9),
-                )
+            if !exact && similarity <= input.config.semantic_node_threshold { continue; }
+            let normalized = if exact { 1.0 } else {
+                clamp01((similarity - input.config.semantic_node_threshold)
+                    / (1.0 - input.config.semantic_node_threshold).max(1e-9))
             };
             let weak_gain = if !exact && similarity < 0.65 {
                 (similarity / 0.65).powi(2)
-            } else {
-                1.0
-            };
+            } else { 1.0 };
             let quality = (normalized * tag.chunk_cosine).sqrt() * weak_gain;
-            bindings.push((
-                exact,
-                node.id,
-                tag.id,
-                weight,
-                Alignment {
-                    candidate_index: index,
-                    candidate_position: tag.position,
-                    quality,
-                    closure: tag.chunk_cosine,
-                },
-            ));
+            bindings.push((exact, node.id, tag.id, weight, Alignment {
+                candidate_index: index, candidate_position: tag.position,
+                quality, closure: tag.chunk_cosine,
+            }));
         }
     }
-    bindings.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| (b.3 * b.4.quality).total_cmp(&(a.3 * a.4.quality)))
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-            .then_with(|| a.4.candidate_index.cmp(&b.4.candidate_index))
-    });
+    bindings.sort_by(|a, b| b.0.cmp(&a.0)
+        .then_with(|| (b.3 * b.4.quality).total_cmp(&(a.3 * a.4.quality)))
+        .then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2))
+        .then_with(|| a.4.candidate_index.cmp(&b.4.candidate_index)));
     let mut used_tags = HashSet::new();
     for (exact, node_id, tag_id, weight, alignment) in bindings {
-        if alignments.contains_key(&node_id) || used_tags.contains(&tag_id) {
-            continue;
-        }
+        if alignments.contains_key(&node_id) || used_tags.contains(&tag_id) { continue; }
         used_tags.insert(tag_id);
         output.exact_matched_nodes += usize::from(exact);
         output.semantic_matched_nodes += usize::from(!exact);
@@ -1058,10 +1166,7 @@ fn evaluate_topology(
         node_quality_mass += weight * alignment.quality * alignment.quality;
         alignments.insert(node_id, alignment);
     }
-    let density = support_density(
-        alignments.values().map(|a| a.quality).sum(),
-        curve.tags.len(),
-    );
+    let density = support_density(alignments.values().map(|a| a.quality).sum(), curve.tags.len());
     output.candidate_support_density = density;
     matched_node_weight *= density;
     node_quality_mass *= density;
@@ -1226,6 +1331,12 @@ struct ObservableOutput {
     transfer_potential: f64,
     tail_only_ratio: f64,
     field_support: f64,
+    intent_coverage_factor: f64,
+    hit_seed_energy: f64,
+    total_seed_energy: f64,
+    semantic_field_contacts: usize,
+    #[serde(skip)]
+    genus: GenusEvidence,
 }
 
 fn scalar_field_support(coverage: f64, potential: f64) -> f64 {
@@ -1237,43 +1348,110 @@ fn scalar_field_support(coverage: f64, potential: f64) -> f64 {
     clamp01(domain.max(tail))
 }
 
+/// Seed energy is counted once, with exact contacts reserving endpoints before
+/// semantic contacts. No peer candidate or additional SQL contributes evidence.
+fn intent_coverage(curve: &Curve, input: &NativeInput, vectors: &TagVectorPool,
+    cosines: &CosineCache) -> (f64, f64, f64) {
+    let mut seeds = BTreeMap::<i64, f64>::new();
+    for node in input.query_state.river_nodes.iter().filter(|n| n.hop == 0) {
+        let energy = positive(node.energy);
+        if energy > 0.0 {
+            seeds.entry(node.id).and_modify(|e| *e = e.max(energy)).or_insert(energy);
+        }
+    }
+    let total: f64 = seeds.values().sum();
+    if total <= 1e-12 { return (1.0, 0.0, 0.0); }
+    let maximum = seeds.values().copied().fold(0.0, f64::max);
+    let mut contacts = Vec::new();
+    for (&id, &energy) in &seeds {
+        for tag in &curve.tags {
+            let exact = id == tag.id;
+            let similarity = if exact { 1.0 } else {
+                vectors.get(&id).map(|v| cosines.tag_pair(id, v, tag)).unwrap_or(0.0)
+            };
+            if exact || similarity >= 0.72 {
+                contacts.push((exact, similarity, id, tag.id, energy));
+            }
+        }
+    }
+    contacts.sort_by(|a,b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1))
+        .then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)));
+    let mut used_seeds = HashSet::new();
+    let mut used_tags = HashSet::new();
+    let mut hit = 0.0;
+    for (_, _, seed, tag, energy) in contacts {
+        if used_seeds.contains(&seed) || used_tags.contains(&tag) { continue; }
+        used_seeds.insert(seed);
+        used_tags.insert(tag);
+        hit += energy;
+    }
+    ((hit / (0.55 * total).max(maximum)).sqrt().clamp(0.35, 1.0), hit, total)
+}
+
 fn evaluate_observables(
     curve: &Curve,
     geometry: &GeometryOutput,
     input: &NativeInput,
     workspace: &FieldWorkspace,
     visible: bool,
+    cosines: &CosineCache,
+    vectors: &TagVectorPool,
 ) -> ObservableOutput {
     let mut seen_ids = HashSet::new();
     let tags: Vec<&TagData> = curve.tags.iter().filter(|t| seen_ids.insert(t.id)).collect();
     let chain_size = tags.len().max(1) as f64;
     let mut exact_seed_hits = 0usize;
-    let mut local_contacts = 0usize;
-    let mut transfer_contacts = 0usize;
+    let mut local_contacts = 0.0;
+    let mut transfer_contacts = 0.0;
+    let mut semantic_field_contacts = 0usize;
     let mut local_potential = 0.0;
     let mut transfer_potential = 0.0;
     let mut tail_only = 0usize;
     let mut boundary: f64 = 0.0;
 
     for tag in &tags {
-        let local = workspace.local.get(&tag.id).copied().unwrap_or(0.0);
-        let transfer = workspace.transfer.get(&tag.id).copied().unwrap_or(0.0);
+        let mut local = workspace.local.get(&tag.id).copied().unwrap_or(0.0);
+        let mut transfer = workspace.transfer.get(&tag.id).copied().unwrap_or(0.0);
+        let exact_local = workspace.local.contains_key(&tag.id);
+        let exact_transfer = workspace.transfer.contains_key(&tag.id);
+        let mut local_contact = if workspace.local_domain.contains(&tag.id) { 1.0 } else { 0.0 };
+        let mut transfer_contact = if workspace.transfer_domain.contains(&tag.id) { 1.0 } else { 0.0 };
+        if !exact_local || !exact_transfer {
+            let best = input.query_state.river_nodes.iter().filter_map(|node| {
+                let vector = vectors.get(&node.id)?;
+                let similarity = cosines.tag_pair(node.id, vector, tag);
+                (similarity > 0.82).then_some((node.id, similarity))
+            }).max_by(|a,b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
+            if let Some((id, similarity)) = best {
+                let discount = 0.75 * clamp01((similarity - 0.82) / 0.18);
+                if !exact_local {
+                    local = discount * workspace.local.get(&id).copied().unwrap_or(0.0);
+                    local_contact = if workspace.local_domain.contains(&id) { discount } else { 0.0 };
+                }
+                if !exact_transfer {
+                    transfer = discount * workspace.transfer.get(&id).copied().unwrap_or(0.0);
+                    transfer_contact = if workspace.transfer_domain.contains(&id) { discount } else { 0.0 };
+                }
+                semantic_field_contacts += usize::from(local > 0.0 || transfer > 0.0);
+            }
+        }
         exact_seed_hits += usize::from(workspace.source_ids.contains(&tag.id));
-        local_contacts += usize::from(workspace.local_domain.contains(&tag.id));
-        transfer_contacts += usize::from(workspace.transfer_domain.contains(&tag.id));
+        local_contacts += local_contact;
+        transfer_contacts += transfer_contact;
         local_potential += local;
         transfer_potential += transfer;
         tail_only += usize::from(
             (local > 0.0 || transfer > 0.0)
-                && !workspace.local_domain.contains(&tag.id)
-                && !workspace.transfer_domain.contains(&tag.id),
+                && local_contact == 0.0 && transfer_contact == 0.0,
         );
         boundary = boundary
-            .max((clamp01(cosine(&input.query.vector, &tag.vector)) * tag.chunk_cosine).sqrt());
+            .max((clamp01(cosines.query_tag(&input.query.vector, tag)) * tag.chunk_cosine).sqrt());
     }
 
-    let local_coverage = local_contacts as f64 / chain_size;
-    let transfer_coverage = transfer_contacts as f64 / chain_size;
+    let (intent_factor, hit_seed_energy, total_seed_energy) =
+        intent_coverage(curve, input, vectors, cosines);
+    let local_coverage = local_contacts / chain_size;
+    let transfer_coverage = transfer_contacts / chain_size;
     let local_mean = local_potential / chain_size;
     let transfer_mean = transfer_potential / chain_size;
     let tail_ratio = tail_only as f64 / chain_size;
@@ -1307,7 +1485,12 @@ fn evaluate_observables(
         transfer_potential: transfer_mean,
         tail_only_ratio: tail_ratio,
         field_support: scalar_field_support(local_coverage, local_mean)
-            .max(scalar_field_support(transfer_coverage, transfer_mean)),
+            .max(scalar_field_support(transfer_coverage, transfer_mean)) * intent_factor,
+        intent_coverage_factor: intent_factor,
+        hit_seed_energy,
+        total_seed_energy,
+        semantic_field_contacts,
+        genus: genus_evidence(curve, input, vectors, cosines),
     }
 }
 
@@ -1331,44 +1514,34 @@ fn anchor_contacts(
     seeds: &[(i64, f64)],
     seed_vectors: &TagVectorPool,
     config: &NativeConfig,
+    cosines: &CosineCache,
 ) -> Vec<(i64, i64, bool, f64, f64, f64)> {
     // Enumerate edges before assignment: exact contacts reserve both endpoints.
     let mut edges = Vec::new();
     for (seed_id, mass) in seeds {
         for tag in &curve.tags {
             let exact = tag.id == *seed_id;
-            let similarity = if exact {
-                1.0
-            } else {
-                seed_vectors
-                    .get(seed_id)
-                    .map(|vector| cosine(vector, &tag.vector))
-                    .unwrap_or(0.0)
+            let similarity = if exact { 1.0 } else {
+                seed_vectors.get(seed_id)
+                    .map(|vector| cosines.tag_pair(*seed_id, vector, tag)).unwrap_or(0.0)
             };
             if exact || similarity >= config.semantic_anchor_threshold.max(0.88) {
                 edges.push((*seed_id, tag.id, exact, similarity, *mass, tag.chunk_cosine));
             }
         }
     }
-    edges.sort_by(|a, b| {
-        b.2.cmp(&a.2)
-            .then_with(|| (b.3 * b.4 * b.5).total_cmp(&(a.3 * a.4 * a.5)))
-            .then_with(|| a.0.cmp(&b.0))
-            .then_with(|| a.1.cmp(&b.1))
-    });
+    edges.sort_by(|a, b| b.2.cmp(&a.2)
+        .then_with(|| (b.3 * b.4 * b.5).total_cmp(&(a.3 * a.4 * a.5)))
+        .then_with(|| a.0.cmp(&b.0)).then_with(|| a.1.cmp(&b.1)));
     let mut used_seeds = HashSet::new();
     let mut used_tags = HashSet::new();
     let mut contacts = Vec::new();
     for edge in edges {
-        if used_seeds.contains(&edge.0) || used_tags.contains(&edge.1) {
-            continue;
-        }
+        if used_seeds.contains(&edge.0) || used_tags.contains(&edge.1) { continue; }
         used_seeds.insert(edge.0);
         used_tags.insert(edge.1);
         contacts.push(edge);
-        if contacts.len() == 3 {
-            break;
-        }
+        if contacts.len() == 3 { break; }
     }
     contacts
 }
@@ -1380,20 +1553,16 @@ fn compute_anchors(
     artifact: &NativeArtifact,
     config: &NativeConfig,
     fallback: bool,
+    cosines: &CosineCache,
     explicit_ids: &HashSet<i64>,
 ) -> Vec<AnchorOutput> {
     let contacts: Vec<Vec<(i64, i64, bool, f64, f64, f64)>> = curves
         .par_iter()
-        .map(|curve| anchor_contacts(curve, seeds, seed_vectors, config))
+        .map(|curve| anchor_contacts(curve, seeds, seed_vectors, config, cosines))
         .collect();
-    let explicit_max = seeds
-        .iter()
-        .filter(|s| explicit_ids.contains(&s.0))
-        .map(|s| positive(s.1))
-        .fold(0.0, f64::max);
-    let max_seed_mass = if explicit_max > 0.0 {
-        explicit_max
-    } else {
+    let explicit_max = seeds.iter().filter(|s| explicit_ids.contains(&s.0))
+        .map(|s| positive(s.1)).fold(0.0, f64::max);
+    let max_seed_mass = if explicit_max > 0.0 { explicit_max } else {
         seeds.iter().map(|seed| positive(seed.1)).fold(0.0, f64::max)
     };
     contacts
@@ -1424,25 +1593,15 @@ fn compute_anchors(
                     exact += 1;
                     1.0
                 } else {
-                    config.semantic_anchor_discount
-                        * clamp01(
-                            (contact.3 - config.semantic_anchor_threshold.max(0.88))
-                                / (1.0 - config.semantic_anchor_threshold.max(0.88)).max(1e-9),
-                        )
+                    config.semantic_anchor_discount * clamp01(
+                        (contact.3 - config.semantic_anchor_threshold.max(0.88))
+                            / (1.0 - config.semantic_anchor_threshold.max(0.88)).max(1e-9))
                 };
                 let grounding_gain = if !explicit_ids.contains(&contact.0) {
                     0.35
-                } else {
-                    1.0
-                };
-                let contribution = clamp01(
-                    normalized_mass
-                        * specificity
-                        * contact.5
-                        * rarity
-                        * match_weight
-                        * grounding_gain,
-                );
+                } else { 1.0 };
+                let contribution =
+                    clamp01(normalized_mass * specificity * contact.5 * rarity * match_weight * grounding_gain);
                 no_contact_probability *= 1.0 - contribution;
                 closure_sum += contact.5;
             }
@@ -1460,26 +1619,17 @@ fn compute_anchors(
             if fallback {
                 reliability = reliability.min(config.fallback_reliability_cap);
             }
-            if implicit_only {
-                reliability = reliability.min(0.35);
-            }
+            if implicit_only { reliability = reliability.min(0.35); }
             AnchorOutput {
                 score,
                 reliability,
-                strength: if implicit_only {
-                    clamp01(score * reliability).min(0.035)
-                } else {
-                    clamp01(score * reliability)
-                },
+                strength: if implicit_only { clamp01(score * reliability).min(0.035) }
+                    else { clamp01(score * reliability) },
                 implicit_only,
-                explicit_exact_contacts: candidate_contacts
-                    .iter()
-                    .filter(|c| c.2 && explicit_ids.contains(&c.0))
-                    .count(),
-                explicit_semantic_contacts: candidate_contacts
-                    .iter()
-                    .filter(|c| !c.2 && explicit_ids.contains(&c.0))
-                    .count(),
+                explicit_exact_contacts: candidate_contacts.iter()
+                    .filter(|c| c.2 && explicit_ids.contains(&c.0)).count(),
+                explicit_semantic_contacts: candidate_contacts.iter()
+                    .filter(|c| !c.2 && explicit_ids.contains(&c.0)).count(),
                 has_explicit_focus: explicit_max > 0.0,
                 contacted_seeds: contacted,
                 exact_contacts: exact,
@@ -1508,6 +1658,7 @@ struct ScoredWork {
     path_bonus: f64,
     anchor_bonus: f64,
     final_score: f64,
+    ranking_score: f64,
 }
 
 #[derive(Clone, Serialize)]
@@ -1646,8 +1797,8 @@ fn compute_query_morphology(input: &NativeInput) -> QueryMorphology {
     let chain_fit = reached_nodes
         .iter()
         .filter(|id| {
-            inbound_degree.get(*id).copied().unwrap_or(0) <= 1
-                && outbound_degree.get(*id).copied().unwrap_or(0) <= 1
+            inbound_degree.get(id).copied().unwrap_or(0) <= 1
+                && outbound_degree.get(id).copied().unwrap_or(0) <= 1
         })
         .count() as f64
         / reached_count;
@@ -1818,7 +1969,8 @@ fn compute_omega(input: &NativeInput) -> OmegaOutput {
     } else {
         0.5
     };
-    let omega = clamp01(geometric * observation_factor);
+    let explained = input.calibration.explained_ratio.map(clamp01).unwrap_or(1.0);
+    let omega = clamp01(geometric * observation_factor * explained);
     let regime = if omega < input.config.collapsed_threshold {
         "collapsed"
     } else if omega < input.config.sparse_threshold {
@@ -1853,7 +2005,7 @@ fn assign_v3_scores(
         let structural = (item.topology.matched_edge_coverage
             * item.topology.reliability
             * item.observables.closure)
-        .cbrt();
+            .cbrt();
         item.role = if mode == "atomic" {
             "atomic_concept"
         } else if direct_answer {
@@ -1872,40 +2024,27 @@ fn assign_v3_scores(
         let confidence = branch_confidence(&item.topology, mode);
         let direction = if item.topology.matched_edges > 0 {
             0.25 + 0.75 * item.topology.direction_score
-        } else {
-            0.25
-        };
-        let requested = positive(config.topology_bonus_cap)
-            * item.graph_score
-            * confidence
-            * direction
-            * precision_grounding(&item.topology);
+        } else { 0.25 };
+        let requested = positive(config.topology_bonus_cap) * item.graph_score
+            * confidence * direction * precision_grounding(&item.topology);
         item.v2_bonus = clamp01(requested.min(positive(config.topology_bonus_cap)));
     }
 
-    // Absolute activation: unrelated candidates cannot change eligibility.
-    let threshold = clamp01(config.anchor_activation_floor);
     let graph_gate = omega.omega.powf(config.omega_gamma.max(0.0));
 
     for item in work.iter_mut() {
-        let activation = if item.anchor.strength <= threshold {
-            0.0
-        } else if config.anchor_saturation - threshold > 1e-12 {
-            let normalized = clamp01(
-                (item.anchor.strength - threshold) / (config.anchor_saturation - threshold),
-            );
-            normalized * normalized * (3.0 - 2.0 * normalized)
-        } else {
-            1.0
-        };
-        item.anchor_bonus = config.anchor_bonus_cap * activation;
-        if omega.omega < config.struct_role_min_omega && item.role == "structural_explanation" {
+        // Keep anchor observations for roles and traces, never as a ranking reward.
+        item.anchor_bonus = 0.0;
+        if omega.omega < config.struct_role_min_omega
+            && item.role == "structural_explanation"
+        {
             item.role = "thematic_neighbor".to_string();
         }
+
         item.gated_bonus = (item.v2_bonus * graph_gate)
             .min(positive(config.topology_bonus_cap - item.path_bonus));
-        item.final_score =
-            clamp01(item.pure_score + item.path_bonus + item.gated_bonus + item.anchor_bonus);
+        item.final_score = clamp01(item.pure_score + item.path_bonus + item.gated_bonus);
+        item.ranking_score = item.final_score;
     }
 }
 
@@ -1978,6 +2117,7 @@ struct NativeOutput {
     parameters: Value,
 }
 
+
 pub(crate) fn run_native(
     runtime: &MemoRuntime,
     db_path: &str,
@@ -1989,6 +2129,7 @@ pub(crate) fn run_native(
         .map_err(|error| format!("invalid RiverMemo native input JSON: {}", error))?;
     if let Some(handle) = input.observation_handle.as_deref() {
         let cached = runtime.get_query_observation(handle, artifact_sig)?;
+        input.calibration = cached.calibration.clone();
         input.query.vector = cached.original_query_vector.as_ref().clone();
         input.denoised_vector = cached.enhanced_query_vector.as_ref().clone();
         input.local_vector = cached.local_vector.as_ref().clone();
@@ -2049,20 +2190,31 @@ pub(crate) fn run_native(
         ));
     }
 
+    let mut tag_vectors = TagVectorPool::new();
     let load_started = Instant::now();
     let connection = open_readonly(db_path)?;
     let artifact = load_artifact_from_runtime(runtime, db_path, artifact_sig)?;
-    let mut tag_vectors = TagVectorPool::new();
-    let curve_load = load_curves(&connection, &input.candidates, dimension)?;
+    let connection = &connection;
+    let curve_load = load_curves(connection, &input.candidates, dimension)?;
     let mut curves = curve_load.curves;
     // 显式空集合也意味着无权限；必须在候选归一化和统计前移除越权项。
-    let allowed: Option<HashSet<i64>> = input
-        .allowed_file_ids
-        .as_ref()
+    let allowed: Option<HashSet<i64>> = input.allowed_file_ids.as_ref()
         .map(|ids| ids.iter().copied().collect());
     if let Some(scope) = &allowed {
         curves.retain(|curve| scope.contains(&curve.file_id));
     }
+    // Exact scoped V5 retrieval. Keep the local lexical and time channels
+    // in the union even when their chunks fall outside the warped shortlist.
+    let before_warped = curves.len();
+    if input.config.warped_chunks && curves.len() > input.config.max_union_candidates {
+        let scores = crate::warped::chunk_scores(
+            curves.iter().map(|c| c.chunk_vector.as_ref()), &input.query.vector)?;
+        let mut ranked: Vec<_> = curves.iter().zip(scores).map(|(c, score)| (c.id, score)).collect();
+        ranked.sort_unstable_by(|a,b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let ids: HashSet<_> = ranked.iter().take(input.config.max_union_candidates.max(1)).map(|r| r.0).collect();
+        curves.retain(|c| ids.contains(&c.id) || c.bm25_score > 0.0 || c.time_score > 0.0);
+    }
+    let after_warped = curves.len();
     let original_score_by_id: HashMap<i64, f64> = input
         .candidates
         .iter()
@@ -2083,23 +2235,13 @@ pub(crate) fn run_native(
     // Anchor hits count only Tags with a loadable vector, as when every candidate
     // Tag was loaded up front, so the local-domain Tags are checked now; the
     // other Tags are read only for the curves that survive selection.
-    let file_tags =
-        |curve: &Curve| curve_load.relations.get(&curve.file_id).into_iter().flatten();
-    let domain_tag_ids: Vec<i64> = curves
-        .iter()
-        .flat_map(file_tags)
-        .map(|relation| relation.0)
-        .filter(|id| local_domain.contains(id))
-        .collect();
-    let domain_stats =
-        ensure_tag_vectors_loaded(&connection, &mut tag_vectors, &domain_tag_ids, dimension)?;
-    compute_anchor_scores(&mut curves, |curve| {
-        file_tags(curve)
-            .filter(|relation| {
-                local_domain.contains(&relation.0) && tag_vectors.contains_key(&relation.0)
-            })
-            .count()
-    });
+    let file_tags = |curve: &Curve| curve_load.relations.get(&curve.file_id).into_iter().flatten();
+    let domain_tag_ids: Vec<i64> = curves.iter().flat_map(file_tags)
+        .map(|relation| relation.0).filter(|id| local_domain.contains(id)).collect();
+    let domain_stats = ensure_tag_vectors_loaded(connection, &mut tag_vectors, &domain_tag_ids, dimension)?;
+    compute_anchor_scores(&mut curves, |curve| file_tags(curve)
+        .filter(|relation| local_domain.contains(&relation.0) && tag_vectors.contains_key(&relation.0))
+        .count());
     curves.par_iter_mut().for_each(|curve| {
         curve.query_score = cosine(&input.query.vector, &curve.chunk_vector);
         curve.denoised_score = cosine(&input.denoised_vector, &curve.chunk_vector);
@@ -2108,13 +2250,8 @@ pub(crate) fn run_native(
     });
     let projected_count = curves.len();
     let mut curves = select_superset(curves, &input.config);
-    let selected_tag_ids: Vec<i64> = curves
-        .iter()
-        .flat_map(file_tags)
-        .map(|relation| relation.0)
-        .collect();
-    let selected_stats =
-        ensure_tag_vectors_loaded(&connection, &mut tag_vectors, &selected_tag_ids, dimension)?;
+    let selected_tag_ids: Vec<i64> = curves.iter().flat_map(file_tags).map(|relation| relation.0).collect();
+    let selected_stats = ensure_tag_vectors_loaded(connection, &mut tag_vectors, &selected_tag_ids, dimension)?;
     attach_tags(&mut curves, &curve_load.relations, &tag_vectors);
     let selected_count = curves.len();
 
@@ -2134,30 +2271,22 @@ pub(crate) fn run_native(
             .iter()
             .map(|entry| entry.0)
             .collect(),
-        active_edges: input
-            .query_state
-            .river_edges
-            .iter()
-            .filter_map(|edge| {
-                // Query support is conditioned on an observed, real transport edge.
-                let flow = clamp01(if edge.normalized_flow != 0.0 {
-                    edge.normalized_flow
-                } else {
-                    edge.flow
-                });
-                (flow >= input.config.minimum_river_edge_flow
-                    && artifact.edge_weight(edge.source_id, edge.target_id) > 0.0)
-                    .then_some(((edge.source_id, edge.target_id), flow))
-            })
-            .collect(),
+        active_edges: input.query_state.river_edges.iter().filter_map(|edge| {
+            // Query support is conditioned on an observed, real transport edge.
+            let flow = clamp01(if edge.normalized_flow != 0.0 {
+                edge.normalized_flow
+            } else { edge.flow });
+            (flow >= input.config.minimum_river_edge_flow
+                && artifact.edge_weight(edge.source_id, edge.target_id) > 0.0)
+                .then_some(((edge.source_id, edge.target_id), flow))
+        }).collect(),
     };
     let direct_ids: Vec<i64> = input
         .query_state
         .field_provenance
         .iter()
         .filter(|entry| {
-            entry.hop == 0
-                && matches!(entry.source_type.as_str(), "core" | "lexical_seed" | "seed")
+            entry.hop == 0 && matches!(entry.source_type.as_str(), "core" | "lexical_seed" | "seed")
         })
         .map(|entry| entry.id)
         .collect();
@@ -2181,13 +2310,9 @@ pub(crate) fn run_native(
         .collect();
 
     let maximum_seed = seeds.iter().map(|s| s.1).fold(0.0, f64::max);
-    let core_ids: HashSet<i64> = input
-        .query_state
-        .field_provenance
-        .iter()
+    let core_ids: HashSet<i64> = input.query_state.field_provenance.iter()
         .filter(|p| p.hop == 0 && matches!(p.source_type.as_str(), "core" | "lexical_seed"))
-        .map(|p| p.id)
-        .collect();
+        .map(|p| p.id).collect();
     seeds.retain(|s| s.1 >= maximum_seed * 0.2 || core_ids.contains(&s.0));
 
     // Query River 节点和 Direct Anchor/Seed 共享一次分块 Tag 向量读取。
@@ -2199,25 +2324,25 @@ pub(crate) fn run_native(
         .map(|node| node.id)
         .collect();
     requested_tag_ids.extend(seeds.iter().map(|seed| seed.0));
-    requested_tag_ids.extend(
-        input
-            .query_state
-            .river_edges
-            .iter()
-            .filter(|edge| edge.wormhole)
-            .map(|edge| edge.target_id),
-    );
-    let query_stats =
-        ensure_tag_vectors_loaded(&connection, &mut tag_vectors, &requested_tag_ids, dimension)?;
+    requested_tag_ids.extend(input.query_state.river_edges.iter()
+        .filter(|edge| edge.wormhole).map(|edge| edge.target_id));
+    let query_stats = ensure_tag_vectors_loaded(
+        connection, &mut tag_vectors, &requested_tag_ids, dimension)?;
     let query_tag_sql_batches = query_stats.sql_batches;
     let query_and_seed_tag_vectors = tag_vectors;
-    let mut wormhole_model = wormhole::build(&input, &query_and_seed_tag_vectors, &artifact);
-    let mut wormhole_gate = wormhole::gate(&mut wormhole_model, &connection)?;
-    wormhole::refine(&mut wormhole_model, &mut wormhole_gate, &connection, &input)?;
+    let chart = route_omega::prepare(&input, &query_and_seed_tag_vectors, &artifact);
     let load_ms = load_started.elapsed().as_secs_f64() * 1000.0;
 
     let compute_started = Instant::now();
     let morphology = compute_query_morphology(&input);
+    let cosines = CosineCache::build(
+        &curves,
+        &input.query.vector,
+        input.query_state.river_nodes.iter().map(|node| node.id)
+            .chain(seeds.iter().map(|seed| seed.0))
+            .chain(input.calibration.superseded_ids.iter().copied()),
+        &query_and_seed_tag_vectors,
+    );
 
     // Indexed parallel results preserve curve order; rewards do not depend on peers.
     let anchor_results = compute_anchors(
@@ -2227,6 +2352,7 @@ pub(crate) fn run_native(
         &artifact,
         &input.config,
         fallback_anchor,
+        &cosines,
         &core_ids,
     );
     let core_tag_names: HashSet<String> = input
@@ -2243,17 +2369,30 @@ pub(crate) fn run_native(
         })
         .collect();
 
+    let focus_targets = exact_focus_targets(&input, &workspace.active_edges);
+    let omega = compute_omega(&input);
+    let path_gate = if omega.omega > 0.0 {
+        omega.omega.powf(input.config.omega_gamma.max(0.0))
+    } else { 0.0 };
     let mut work: Vec<ScoredWork> = curves
         .into_par_iter()
         .zip(anchor_results.into_par_iter())
         .map(|(curve, anchor)| {
             let geometry = evaluate_path(&curve, &workspace, &artifact, &input.config);
-            let topology = evaluate_topology(&curve, &input, &artifact, &query_and_seed_tag_vectors);
+            let topology = evaluate_topology(
+                &curve, &input, &artifact, &query_and_seed_tag_vectors, &cosines,
+            );
             let visible = true; // 越权候选已在进入候选池前删除。
-            let observables =
-                evaluate_observables(&curve, &geometry, &input, &workspace, visible);
+            let mut observables =
+                evaluate_observables(&curve, &geometry, &input, &workspace, visible, &cosines,
+                    &query_and_seed_tag_vectors);
+            if observables.genus.limiting.is_some() && !focus_targets.is_empty() {
+                observables.genus.exact_focus_target = curve.tags.iter()
+                    .find(|tag| focus_targets.contains(&tag.id)).map(|tag| tag.id);
+            }
+            let measured = chart.vector.as_ref().map_or(curve.query_score, |q| cosine(q, &curve.chunk_vector));
             let (semantic_base, field_score, field_resonance_bonus) =
-                field_resonance(&curve, &input, observables.field_support);
+                gated_field_resonance(&curve, &input, observables.field_support, &observables.genus, measured);
             let topology_raw = clamp01(
                 0.625 * geometry.path_quality
                     + 0.375
@@ -2270,7 +2409,7 @@ pub(crate) fn run_native(
             let topology_bonus =
                 input.config.topology_bonus_cap * topology_raw * topology_reliability;
             let pure_score = semantic_base;
-            let path_bonus = topology_bonus.min(input.config.topology_bonus_cap);
+            let path_bonus = topology_bonus.min(input.config.topology_bonus_cap) * path_gate;
             let atomic_score = 0.75 * topology.node_graph_score + 0.25 * topology.edge_graph_score;
             let propositional_score =
                 0.25 * topology.node_graph_score + 0.75 * topology.edge_graph_score;
@@ -2298,11 +2437,11 @@ pub(crate) fn run_native(
                 path_bonus,
                 anchor_bonus: 0.0,
                 final_score: 0.0,
+                ranking_score: 0.0,
             }
         })
         .collect();
 
-    let omega = compute_omega(&input);
     let mode = morphology.dominant_mode.as_str();
     assign_v3_scores(&mut work, mode, &omega, &input.config);
     work.sort_by(|left, right| {
@@ -2319,9 +2458,9 @@ pub(crate) fn run_native(
             })
             .then_with(|| left.curve.union_rank.cmp(&right.curve.union_rank))
     });
-    let wormhole_traces = wormhole::fuse_rrf(&mut work, &wormhole_model, &input, &omega);
+    let wormhole_traces = wormhole::apply_ordinary_proxy(&mut work, &input, &omega, &artifact);
     // Stable sort retains the complete baseline comparator for equal fusion scores.
-    work.sort_by(|a, b| b.final_score.total_cmp(&a.final_score));
+    work.sort_by(|a, b| b.ranking_score.total_cmp(&a.ranking_score));
     let ranked_count = work.len();
 
     let results: Vec<NativeResultItem> = work
@@ -2344,7 +2483,8 @@ pub(crate) fn run_native(
                 .cloned()
                 .collect();
             let topology_v3 = if input.include_trace {
-                Some(json!({
+                let measured = chart.vector.as_ref().map_or(item.curve.query_score, |q| cosine(q, &item.curve.chunk_vector));
+                Some(serde_json::json!({
                     "mode": "conservative_candidate_self_topology_v2.2",
                     "branchNodeCoverage": clamp01(item.topology.matched_node_coverage / 0.35),
                     "branchEdgeCoverage": clamp01(item.topology.matched_edge_coverage / 0.20),
@@ -2353,8 +2493,9 @@ pub(crate) fn run_native(
                     "strongestNodeMatchQuality": item.topology.strongest_node_match_quality,
                     "precisionGrounding": precision_grounding(&item.topology),
                     "fieldSupport": item.observables.field_support,
-                    "fieldResonanceBeforeSupport": field_resonance(&item.curve, &input, 1.0).2,
+                    "fieldResonanceBeforeSupport": gated_field_resonance(&item.curve, &input, 1.0, &item.observables.genus, measured).2,
                     "queryScore": clamp01(item.curve.query_score),
+
                     "fieldScore": item.field_score,
                     "fieldResonanceBonus": item.field_resonance_bonus,
                     "directEvidence": item.direct_evidence,
@@ -2387,10 +2528,25 @@ pub(crate) fn run_native(
                     "finalScore": item.final_score,
                     "nativeBackend": "rust-rayon"
                 })).map(|mut trace| {
-                    trace["wormholeRrf"] = wormhole_traces
-                        .get(&item.curve.id)
-                        .cloned()
-                        .unwrap_or(Value::Null);
+                    trace["transportedQueryScore"] = Value::from(clamp01(measured));
+                    let genus = &item.observables.genus;
+                    trace["genusGate"] = serde_json::json!(genus.limiting.map(|_| genus.gate()));
+                    trace["genusGateBeforeFocus"] = serde_json::json!(genus.limiting.map(|_| genus.base_gate()));
+                    trace["genusExactFocusTargetId"] = serde_json::json!(genus.exact_focus_target);
+                    trace["genusMissingParentId"] = serde_json::json!(genus.missing_parent);
+                    trace["genusEvidence"] = serde_json::json!(genus.limiting.map(|(id, body, best, affinity)| {
+                        serde_json::json!({"parentId": id, "bodyCosine": body, "affinity": affinity,
+                            "bestTagId": best.map(|(i,_)| item.curve.tags[i].id),
+                            "bestTagName": best.map(|(i,_)| item.curve.tags[i].name.as_str()),
+                            "bestTagCosine": best.map(|(_,s)| s)})
+                    }));
+                    trace["differentiaScore"] = if input.calibration.differentia_vector.is_empty() {
+                        Value::Null
+                    } else {
+                        serde_json::json!(cosine(&input.calibration.differentia_vector, &item.curve.chunk_vector))
+                    };
+                    trace["wormholeUnified"] = wormhole_traces
+                        .get(&item.curve.id).cloned().unwrap_or(Value::Null);
                     trace
                 })
             } else {
@@ -2408,13 +2564,8 @@ pub(crate) fn run_native(
                 anchor_bonus: item.anchor_bonus,
                 path_bonus: item.path_bonus,
                 graph_bonus: item.gated_bonus,
-                score_clipping: positive(
-                    item.pure_score + item.path_bonus + item.gated_bonus + item.anchor_bonus
-                        - wormhole_traces
-                            .get(&item.curve.id)
-                            .and_then(|v| v["baselineScore"].as_f64())
-                            .unwrap_or(item.final_score),
-                ),
+                score_clipping: positive(item.pure_score + item.path_bonus + item.gated_bonus
+                    + item.anchor_bonus - item.final_score),
                 role: item.role,
                 omega: omega.omega,
                 river_regime: omega.regime.clone(),
@@ -2434,7 +2585,13 @@ pub(crate) fn run_native(
         .collect();
     let compute_ms = compute_started.elapsed().as_secs_f64() * 1000.0;
 
-    let output = NativeOutput {
+    let retired_controls = [
+        "conditionalBandwidth", "conditionalClosureBandwidth", "conditionalDirectBandwidth",
+        "minimumPeers", "minimumEffectivePeers", "innovationConfidenceZ", "innovationScale",
+        "anchorActivationZ", "anchorFrontierContrast", "anchorFrontierAbsFloor",
+        "reliabilitySeedSaturation", "anchorBonusCap", "anchorActivationFloor", "anchorSaturation",
+    ];
+    let mut output = NativeOutput {
         schema: RESULT_SCHEMA.to_string(),
         algorithm_version: ALGORITHM_VERSION.to_string(),
         artifact_sig: artifact_sig.to_string(),
@@ -2459,26 +2616,35 @@ pub(crate) fn run_native(
             file_tag_sql_batches: curve_load.file_tag_sql_batches,
             query_tag_sql_batches,
             candidate_tag_vector_sql_batches: domain_stats.sql_batches + selected_stats.sql_batches,
-            candidate_tag_vector_fetched_nodes: domain_stats.fetched_nodes
-                + selected_stats.fetched_nodes,
+            candidate_tag_vector_fetched_nodes: domain_stats.fetched_nodes + selected_stats.fetched_nodes,
         },
         results,
-        parameters: json!({
+        parameters: serde_json::json!({
             "parsedConfig": input.config,
-            "wormholeGateMode": "global-two-joint-files-distinct-checksums-third-tag-explicit-focus",
-            "wormholeEvidenceScope": "global-file-tag-graph; independent-of-candidate-and-retrieval-scope",
-            "wormholeGate": wormhole_gate,
-            "wormholeEligibleRoutes": wormhole_model.eligible_routes,
-            "wormholeAcceptedRoutes": wormhole_model.routes.len(),
-            "wormholeScoring": "strict-global-gate; explanation-weighted-RRF; untouched-baseline-channel",
-            "wormholeRrfK": 60,
-            "wormholeStrongFlowRatio": 0.5,
-            "wormholeWeightReference": "maximum observed non-return ordinary edge flow; observation maximum if absent",
+            "chunkRouting": {"before":before_warped,"after":after_warped},
+            "wormholeGateMode": "directed-ordinary-neighbourhood-v1",
+            "wormholeEvidenceScope": "request-observation-and-published-csr; no-witness-sql",
+            "wormholeGate": chart.routes,
+            "wormholeEligibleRoutes": chart.routes.len(),
+            "wormholeAcceptedRoutes": usize::from(chart.selected.is_some()),
+            "selectedChartSourceTargetOmegaAngle": chart.selected,
+            "wormholeScoring": "common-query-rotation; no-special-bonus; rankingScore=finalScore",
+            "queryCalibration": {
+                "supersededIds": input.calibration.superseded_ids,
+                "differentiaConfidence": input.calibration.differentia_confidence,
+                "explainedRatio": input.calibration.explained_ratio,
+                "differentiaMixingCap": 0.5
+            },
+            "wormholeWeightReference": "positive observed non-return flow to first-hop targets of same explicit source",
             "baselineAlgorithm": "rivermemo.conservative-topology-v2.2",
             "fieldResonanceCap": 0.03,
             "fieldSupportPotentialSaturation": 0.02,
             "fieldSupportCoverageSaturation": 0.5,
             "fieldSupportTailCap": 0.1,
+            "fieldSupportSemanticThreshold": 0.82,
+            "fieldSupportSemanticDiscount": 0.75,
+            "fieldSupportIntentThreshold": 0.72,
+            "fieldSupportIntentFloor": 0.35,
             "implicitContactDiscount": 0.35,
             "implicitStrengthCap": 0.035,
             "weakSemanticPivot": 0.65,
@@ -2495,12 +2661,13 @@ pub(crate) fn run_native(
             "softMatchDiscount": 0.65,
             "graphConfidence": "sqrt(branchCoverage*meanClosure*nodeAlignmentScore)",
             "graphReward": "candidate-self-no-role-multiplier",
-            "retiredControls": ["conditionalBandwidth", "conditionalClosureBandwidth",
-                "conditionalDirectBandwidth", "minimumPeers", "minimumEffectivePeers",
-                "innovationConfidenceZ", "innovationScale", "anchorActivationZ",
-                "anchorFrontierContrast", "anchorFrontierAbsFloor", "reliabilitySeedSaturation"]
+            "retiredControls": retired_controls
         }),
     };
+    output.parameters["anchorReward"] = Value::from("retired-zero-unified-field");
+    output.parameters["queryCalibration"]["genusGateMode"] =
+        Value::from("min-parent-max-body-tag-ramp-0.50-0.72+single-parent-exact-focus-one-hop");
+    output.parameters["queryCalibration"]["exactFocusId"] = serde_json::json!(input.calibration.exact_focus_id);
     serde_json::to_string(&output)
         .map_err(|error| format!("encode RiverMemo native output failed: {}", error))
 }

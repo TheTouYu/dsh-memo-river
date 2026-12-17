@@ -1,3 +1,4 @@
+// Adapted from lioensky/VCPToolBox 08d0477 (CC BY-NC-SA 4.0). See ../UPSTREAM.md.
 //! memo_pipeline —— 票 08 + VCP 2.0 复刻 P1.2：行为等价复刻上游 memo_pipeline.rs（2.0 HEAD 2460 行）。
 //! EPA 轴分析 → 残差金字塔（Gram-Schmidt）→ Handshake → 门控 → Spike 感知 → 融合 → 双场传播。
 //! 公式与系数逐字对齐上游；索引层为 usearch（同版本/同参数/同插入序 → 同 knn 结果）。
@@ -40,7 +41,7 @@ use std::time::{Duration, Instant};
 use usearch::Index;
 
 const PIPELINE_SCHEMA: &str = "vexus-unified-memo-pipeline-v1";
-const PIPELINE_ALGORITHM: &str = "memo.conservative-topology-v2.2";
+const PIPELINE_ALGORITHM: &str = "memo.nnls-cone-experiment-b-v1";
 
 fn positive(value: f64) -> f64 {
     if value.is_finite() {
@@ -200,6 +201,8 @@ struct PipelineConfig {
     /// 缺省 false ⇒ 输出逐字节不变（五腿零漂移）。
     #[serde(default)]
     debug_dual_field_vectors: bool,
+    epa_gate_mode: String,
+    tag_routing_mode: String,
     max_levels: usize,
     pyramid_top_k: usize,
     min_energy_ratio: f64,
@@ -244,6 +247,8 @@ impl Default for PipelineConfig {
             max_field_projection_nodes: default_max_field_projection_nodes(), // 上游缺省 256（无条件 basin 圈选）
             similarity_mode: None,   // 暗上线：None = v9.2 的 1/(1+L2²)
             debug_dual_field_vectors: false,
+            epa_gate_mode: "backgroundRelative".into(),
+            tag_routing_mode: "cosine".into(),
             max_levels: 3,
             pyramid_top_k: 10,
             min_energy_ratio: 0.1,
@@ -277,7 +282,13 @@ struct EpaCache {
     _energies: Vec<f64>,
     #[serde(default)]
     labels: Vec<String>,
+    #[serde(default = "default_k_sem")]
+    k_sem: usize,
+    #[serde(default)]
+    coverage: Vec<f64>,
 }
+
+fn default_k_sem() -> usize { 8 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -308,6 +319,11 @@ struct EpaOutput {
     bridges: Vec<EpaBridge>,
     basis_count: usize,
     cache_available: bool,
+    out_of_domain: f64,
+    semantic_explained_ratio: f64,
+    in_domain_gate: f64,
+    baseline_coverage: f64,
+    background_ratio: f64,
 }
 
 fn decode_f32_base64(encoded: &str, dimension: usize) -> Option<Vec<f32>> {
@@ -325,7 +341,76 @@ fn decode_f32_base64(encoded: &str, dimension: usize) -> Option<Vec<f32>> {
     )
 }
 
+#[cfg(test)]
 fn analyze_epa(connection: &Connection, query: &[f32], dimension: usize) -> EpaOutput {
+    analyze_epa_with_mode(connection, query, dimension, "absolute")
+}
+
+/// Background is the ratio of expected energies for an isotropic unit query after
+/// subtracting the same mean. It is a calibration reference, not an OOD probability.
+fn calibrated_gate(ratio: f64, baseline: f64, background: f64, mode: &str) -> f64 {
+    match mode {
+        "relativeLinear" => clamp01(ratio / baseline),
+        "relativeSqrt" => clamp01((ratio / baseline).max(0.0).sqrt()),
+        "backgroundRelative" => {
+            if baseline <= background + 1e-8 { 0.0 }
+            else { clamp01((ratio-background)/(baseline-background)) }
+        },
+        _ => clamp01(ratio),
+    }
+}
+
+/// Query-independent part of the EPA cache row: decoded basis and mean, and the
+/// values derived from them alone.
+struct EpaBasis {
+    raw: String,
+    digest: String,
+    dimension: usize,
+    k_sem: usize,
+    labels: Vec<String>,
+    mean: Vec<f32>,
+    bases: Vec<Vec<f32>>,
+    semantic_count: usize,
+    baseline_coverage: f64,
+    background_ratio: f64,
+}
+
+/// The most recently decoded EPA cache row. It is reused only when the stored
+/// JSON text and the dimension are identical, so any write to the row (in any
+/// database) decodes again; the per-query arithmetic is unchanged.
+static EPA_BASIS: std::sync::Mutex<Option<Arc<EpaBasis>>> = std::sync::Mutex::new(None);
+
+fn decode_epa_basis(raw: String, dimension: usize) -> Option<EpaBasis> {
+    let cache: EpaCache = serde_json::from_str(&raw).ok()?;
+    let mean = decode_f32_base64(&cache.mean, dimension)?;
+    let bases: Vec<Vec<f32>> = cache
+        .basis
+        .iter()
+        .filter_map(|encoded| decode_f32_base64(encoded, dimension))
+        .collect();
+    let semantic_count = cache.k_sem.max(1).min(bases.len());
+    let baseline_coverage=cache.coverage.get(semantic_count.saturating_sub(1)).copied()
+        .filter(|v|v.is_finite() && *v>0.0 && *v<=1.0)
+        .unwrap_or(semantic_count as f64/dimension.max(1) as f64).max(1e-4);
+    let mean_captured=bases.iter().take(semantic_count).map(|b|dot(&mean,b).powi(2)).sum::<f64>();
+    let background_ratio=clamp01((semantic_count as f64/dimension.max(1) as f64+mean_captured)
+        /(1.0+dot(&mean,&mean)));
+    use sha2::{Digest, Sha256};
+    let digest=format!("{:x}",Sha256::digest(raw.as_bytes()));
+    Some(EpaBasis {
+        raw, digest, dimension, k_sem: cache.k_sem, labels: cache.labels, mean, bases,
+        semantic_count, baseline_coverage, background_ratio,
+    })
+}
+
+#[cfg(test)]
+fn analyze_epa_with_mode(connection: &Connection, query: &[f32], dimension: usize, mode: &str) -> EpaOutput {
+    analyze_epa_with_digest(connection,query,dimension,mode,&mut None)
+}
+
+fn analyze_epa_with_digest(connection: &Connection, query: &[f32], dimension: usize,
+    mode: &str, digest:&mut Option<String>) -> EpaOutput {
+    *digest=None;
     let empty = || EpaOutput {
         logic_depth: 0.0,
         entropy: 1.0,
@@ -334,6 +419,11 @@ fn analyze_epa(connection: &Connection, query: &[f32], dimension: usize) -> EpaO
         bridges: Vec::new(),
         basis_count: 0,
         cache_available: false,
+        out_of_domain: 1.0,
+        semantic_explained_ratio: 0.0,
+        in_domain_gate: 0.0,
+        baseline_coverage: 0.0,
+        background_ratio: 0.0,
     };
     let raw = match connection.query_row(
         "SELECT value FROM kv_store WHERE key = 'epa_basis_cache'",
@@ -343,44 +433,58 @@ fn analyze_epa(connection: &Connection, query: &[f32], dimension: usize) -> EpaO
         Ok(value) => value,
         Err(_) => return empty(),
     };
-    let cache: EpaCache = match serde_json::from_str(&raw) {
-        Ok(value) => value,
-        Err(_) => return empty(),
+    let cached = EPA_BASIS.lock().ok().and_then(|slot| {
+        slot.as_ref().filter(|basis| basis.dimension == dimension && basis.raw == raw).cloned()
+    });
+    let basis = match cached {
+        Some(basis) => basis,
+        None => match decode_epa_basis(raw, dimension) {
+            Some(basis) => {
+                let basis = Arc::new(basis);
+                if let Ok(mut slot) = EPA_BASIS.lock() {
+                    *slot = Some(basis.clone());
+                }
+                basis
+            }
+            None => return empty(),
+        },
     };
-    let mean = match decode_f32_base64(&cache.mean, dimension) {
-        Some(value) => value,
-        None => return empty(),
-    };
-    let bases: Vec<Vec<f32>> = cache
-        .basis
-        .iter()
-        .filter_map(|encoded| decode_f32_base64(encoded, dimension))
-        .collect();
-    if bases.is_empty() {
-        return empty();
-    }
-
+    *digest=Some(basis.digest.clone());
+    let mean = &basis.mean;
+    let bases = &basis.bases;
     let centered: Vec<f32> = query
         .iter()
         .zip(mean.iter())
         .map(|(value, average)| value - average)
         .collect();
     let projections: Vec<f64> = bases.iter().map(|basis| dot(&centered, basis)).collect();
-    let total_energy = projections.iter().map(|value| value * value).sum::<f64>();
-    if total_energy <= 1e-12 {
-        return empty();
-    }
+    let centered_energy = dot(&centered, &centered);
+    let captured = projections.iter().map(|value| value * value).sum::<f64>();
+    let out_of_domain = if centered_energy > 1e-12 {
+        ((centered_energy - captured).max(0.0) / centered_energy).sqrt().clamp(0.0, 1.0)
+    } else { 0.0 };
+    let semantic_count = basis.semantic_count;
+    let total_energy = projections.iter().take(semantic_count).map(|value| value * value).sum::<f64>();
+    let semantic_explained_ratio = if centered_energy > 1e-12 {
+        clamp01(total_energy / centered_energy)
+    } else { 0.0 };
+    let baseline_coverage = basis.baseline_coverage;
+    let background_ratio = basis.background_ratio;
+    let in_domain_gate=if semantic_count==0 || centered_energy<=1e-12 {0.0}
+        else {calibrated_gate(semantic_explained_ratio,baseline_coverage,background_ratio,mode)};
     let probabilities: Vec<f64> = projections
-        .iter()
-        .map(|value| value * value / total_energy)
+        .iter().take(semantic_count)
+        .map(|value| if total_energy > 1e-12 { value * value / total_energy } else { 0.0 })
         .collect();
     let raw_entropy = probabilities
         .iter()
         .filter(|value| **value > 1e-9)
         .map(|value| -value * value.log2())
         .sum::<f64>();
-    let normalized_entropy = if probabilities.len() > 1 {
-        clamp01(raw_entropy / (probabilities.len() as f64).log2())
+    let normalized_entropy = if total_energy <= 1e-12 {
+        1.0
+    } else if basis.k_sem > 1 {
+        clamp01(raw_entropy / (basis.k_sem as f64).log2())
     } else {
         0.0
     };
@@ -390,7 +494,7 @@ fn analyze_epa(connection: &Connection, query: &[f32], dimension: usize) -> EpaO
         .filter(|(_, energy)| **energy > 0.05)
         .map(|(index, energy)| EpaAxis {
             index,
-            label: cache
+            label: basis
                 .labels
                 .get(index)
                 .cloned()
@@ -428,13 +532,18 @@ fn analyze_epa(connection: &Connection, query: &[f32], dimension: usize) -> EpaO
     let resonance = bridges.iter().map(|bridge| bridge.strength).sum();
 
     EpaOutput {
-        logic_depth: 1.0 - normalized_entropy,
+        logic_depth: (1.0 - normalized_entropy) * in_domain_gate,
         entropy: normalized_entropy,
         resonance,
         dominant_axes,
         bridges,
         basis_count: bases.len(),
         cache_available: true,
+        out_of_domain,
+        semantic_explained_ratio,
+        in_domain_gate,
+        baseline_coverage,
+        background_ratio,
     }
 }
 
@@ -477,6 +586,7 @@ struct PyramidLevelOutput {
     residual_energy_ratio: f64,
     energy_explained: f64,
     handshake_features: HandshakeFeatures,
+    nnls_diagnostics: crate::memo_nnls::Diagnostics,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -496,55 +606,6 @@ struct PyramidOutput {
     levels: Vec<PyramidLevelOutput>,
     total_explained_energy: f64,
     features: PyramidFeatures,
-}
-
-fn orthogonal_projection(
-    query: &[f32],
-    tags: &[PyramidTagWork],
-    dimension: usize,
-) -> (Vec<f32>, Vec<f32>, Vec<f64>) {
-    let mut basis: Vec<Vec<f64>> = Vec::with_capacity(tags.len());
-    let mut coefficients = vec![0.0; tags.len()];
-    for (index, tag) in tags.iter().enumerate() {
-        let mut vector: Vec<f64> = tag.vector.iter().map(|value| *value as f64).collect();
-        for unit in &basis {
-            let projection = vector
-                .iter()
-                .zip(unit.iter())
-                .map(|(left, right)| left * right)
-                .sum::<f64>();
-            for offset in 0..dimension {
-                vector[offset] -= projection * unit[offset];
-            }
-        }
-        if normalize(&mut vector) {
-            coefficients[index] = query
-                .iter()
-                .zip(vector.iter())
-                .map(|(left, right)| (*left as f64) * right)
-                .sum::<f64>()
-                .abs();
-            basis.push(vector);
-        }
-    }
-
-    let mut projection = vec![0.0f32; dimension];
-    for unit in &basis {
-        let coefficient = query
-            .iter()
-            .zip(unit.iter())
-            .map(|(left, right)| (*left as f64) * right)
-            .sum::<f64>();
-        for offset in 0..dimension {
-            projection[offset] += (coefficient * unit[offset]) as f32;
-        }
-    }
-    let residual = query
-        .iter()
-        .zip(projection.iter())
-        .map(|(source, explained)| source - explained)
-        .collect();
-    (projection, residual, coefficients)
 }
 
 fn analyze_handshakes(
@@ -629,6 +690,7 @@ fn load_tag_names(
     Ok(names)
 }
 
+#[cfg(test)]
 fn analyze_pyramid(
     index: &Index,
     connection: &Connection,
@@ -637,6 +699,19 @@ fn analyze_pyramid(
     config: &PipelineConfig,
     tag_vectors: &mut TagVectorPool,
     eligible: Option<&HashMap<i64, usize>>,
+) -> std::result::Result<(PyramidOutput, Vec<Vec<PyramidTagWork>>, Vec<Vec<f32>>), String> {
+    analyze_pyramid_routed(index, connection, query, dimension, config, tag_vectors, eligible, None)
+}
+
+fn analyze_pyramid_routed(
+    index: &Index,
+    connection: &Connection,
+    query: &[f32],
+    dimension: usize,
+    config: &PipelineConfig,
+    tag_vectors: &mut TagVectorPool,
+    eligible: Option<&HashMap<i64, usize>>,
+    warped: Option<(&crate::warped::TagField, &EpaOutput)>,
 ) -> std::result::Result<(PyramidOutput, Vec<Vec<PyramidTagWork>>, Vec<Vec<f32>>), String> {
     let original_energy = magnitude(query).powi(2);
     if original_energy <= 1e-12 {
@@ -661,23 +736,26 @@ fn analyze_pyramid(
     let mut levels_work = Vec::new();
     let mut residuals: Vec<Vec<f32>> = Vec::new();
     let mut total_explained = 0.0;
+    let mut excluded = HashSet::new();
     for level in 0..config.max_levels.clamp(1, 8) {
-        let matches = index
-            .search(&residual, config.pyramid_top_k.clamp(1, 128))
-            .map_err(|error| format!("Memo pyramid usearch search failed: {:?}", error))?;
-        if matches.keys.is_empty() {
-            break;
-        }
-        // P3（上游 9aa1f67）：Gram-Schmidt 之前过滤图外 Tag——图外方向拿不到被接纳
-        // 传播种子能承载的能量；不要求出度（eligible = artifact.node_index）。
-        // 命中与距离成对过滤，legacy 档的距离配对不因过滤错位。
-        let hits: Vec<(i64, Option<f32>)> = matches
-            .keys
-            .iter()
-            .zip(matches.distances.iter())
-            .map(|(id, distance)| (*id as i64, Some(*distance)))
-            .filter(|(id, _)| eligible.map_or(true, |nodes| nodes.contains_key(id)))
-            .collect();
+        let hits: Vec<(i64, Option<f32>)> = if let Some((field, epa)) = warped {
+            let base = 0.55 * epa.in_domain_gate * (1.0 - epa.entropy) + 0.30 * epa.logic_depth;
+            let rho = (magnitude(&residual).powi(2) / original_energy).clamp(0.0, 1.0);
+            let position = if !epa.cache_available { 0.25 + 0.25 * level as f64 }
+                else if level == 0 { base }
+                else { base + (1.0 - base) * (1.0 - rho.powf(0.35)) * 0.75 };
+            field.search(&residual, (0.35 + 0.30 * position.clamp(0.0, 1.0)) as f32,
+                config.pyramid_top_k.clamp(1, 64), &excluded)?
+        } else {
+            let matches = index.search(&residual, config.pyramid_top_k.clamp(1, 128))
+                .map_err(|error| format!("Memo pyramid usearch search failed: {:?}", error))?;
+            matches.keys.iter().zip(matches.distances.iter())
+                .map(|(id, distance)| (*id as i64, Some(*distance)))
+                .filter(|(id, _)| eligible.map_or(true, |nodes| nodes.contains_key(id)))
+                .collect()
+        };
+        if hits.is_empty() { break; }
+        if warped.is_some() { excluded.extend(hits.iter().map(|p| p.0)); }
         let ids: Vec<i64> = hits.iter().map(|(id, _)| *id).collect();
         let names = load_tag_names(connection, &ids)?;
         // P1.2：向量装载走请求级共享池（SQL 权威行），池里缺的仍读索引——
@@ -720,11 +798,16 @@ fn analyze_pyramid(
         }
 
         let current_energy = magnitude(&residual).powi(2);
-        let (projection, next_residual, coefficients) =
-            orthogonal_projection(&residual, &tags, dimension);
-        // P3（上游 9aa1f67）：层内归一化——贡献 = 系数 / sqrt(层输入能量)。
-        for (tag, coefficient) in tags.iter_mut().zip(coefficients.iter()) {
-            tag.contribution = *coefficient / current_energy.sqrt().max(1e-12);
+        let cone_tags: Vec<(i64, &[f32])> = tags.iter()
+            .map(|tag| (tag.id, tag.vector.as_ref())).collect();
+        let solution = crate::memo_nnls::solve(&residual, &cone_tags)
+            .map_err(|error| format!("Memo pyramid layer {level}: {error}"))?;
+        let projection = solution.projection;
+        let next_residual = solution.residual;
+        for (tag, coefficient) in tags.iter_mut().zip(&solution.contributions) {
+            // Original unit-Tag reconstruction amplitude relative to layer
+            // input norm, not an independent orthogonal energy contribution.
+            tag.contribution = *coefficient;
         }
         let handshake = analyze_handshakes(&residual, &mut tags, dimension);
         let residual_magnitude = magnitude(&next_residual);
@@ -753,6 +836,7 @@ fn analyze_pyramid(
             residual_energy_ratio: residual_energy / original_energy,
             energy_explained,
             handshake_features: handshake,
+            nnls_diagnostics: solution.diagnostics,
         });
         // P1.2（上游 696）：该层**输入**残差进动态虫洞上下文——只有更深的层能给源提供共鸣。
         if config.spike_routing.dynamic_wormholes {
@@ -858,6 +942,77 @@ fn lexical_grounding(query: &str, name: &str) -> f64 {
         return 0.0;
     }
     tag.intersection(&query).count() as f64 / tag.len() as f64
+}
+
+fn superseded_hypernym(tag: &PyramidTagWork, peers: &[PyramidTagWork], threshold: f64) -> bool {
+    if tag.contribution >= threshold { return false; }
+    let tokens = lexical_tokens(&tag.name);
+    if tokens.is_empty() { return false; }
+    peers.iter().any(|peer| {
+        if peer.id == tag.id || peer.contribution < threshold || peer.similarity <= 0.0 {
+            return false;
+        }
+        let superset = lexical_tokens(&peer.name);
+        tokens.len() < superset.len() && tokens.is_subset(&superset)
+            && cosine(&tag.vector, &peer.vector) < 0.90
+    })
+}
+
+/// Remove only admitted redundant parent directions. All work is FP64;
+/// two-pass reorthogonalization and relative norm guards reject numerical axes.
+fn differentia_direction(
+    query: &[f32], levels: &[Vec<PyramidTagWork>], config: &PipelineConfig,
+    explicit_names: &HashSet<String>,
+) -> (Vec<f32>, Vec<i64>, f64) {
+    let qnorm = magnitude(query);
+    if !qnorm.is_finite() || qnorm <= 1e-12 { return (Vec::new(), Vec::new(), 0.0); }
+    let mut parents: Vec<&PyramidTagWork> = Vec::new();
+    for tags in levels {
+        let maximum = tags.iter().map(|t| positive(t.contribution)).fold(0.0, f64::max);
+        let threshold = (maximum * config.seed_contribution_ratio.clamp(0.0, 1.0))
+            .max(config.seed_contribution_floor.max(0.0));
+        for tag in tags {
+            if !explicit_names.contains(&tag.name.trim().to_lowercase())
+                && superseded_hypernym(tag, tags, threshold)
+                && cosine(query, &tag.vector) >= 0.65 {
+                parents.push(tag);
+            }
+        }
+    }
+    parents.sort_by_key(|t| t.id);
+    parents.dedup_by_key(|t| t.id);
+    let mut basis: Vec<Vec<f64>> = Vec::new();
+    let mut ids = Vec::new();
+    for parent in parents {
+        if parent.vector.len() != query.len() { continue; }
+        let mut axis: Vec<f64> = parent.vector.iter().map(|v| *v as f64).collect();
+        let original = axis.iter().map(|v| v*v).sum::<f64>().sqrt();
+        if !original.is_finite() || original <= 1e-12 { continue; }
+        for _ in 0..2 {
+            for unit in &basis {
+                let projection = axis.iter().zip(unit).map(|(a,b)| a*b).sum::<f64>();
+                for (a,b) in axis.iter_mut().zip(unit) { *a -= projection*b; }
+            }
+        }
+        let norm = axis.iter().map(|v| v*v).sum::<f64>().sqrt();
+        if !norm.is_finite() || norm <= 1e-5 * original { continue; }
+        for value in &mut axis { *value /= norm; }
+        basis.push(axis);
+        ids.push(parent.id);
+    }
+    if basis.is_empty() { return (Vec::new(), ids, 0.0); }
+    let mut residual: Vec<f64> = query.iter().map(|v| *v as f64 / qnorm).collect();
+    for _ in 0..2 {
+        for unit in &basis {
+            let projection = residual.iter().zip(unit).map(|(a,b)| a*b).sum::<f64>();
+            for (a,b) in residual.iter_mut().zip(unit) { *a -= projection*b; }
+        }
+    }
+    let norm = residual.iter().map(|v| v*v).sum::<f64>().sqrt();
+    if !norm.is_finite() || norm < 1e-4 { return (Vec::new(), ids, 0.0); }
+    // Smoothly attenuate near-degenerate directions instead of amplifying noise.
+    let confidence = clamp01(norm / 0.1);
+    (residual.into_iter().map(|v| (v/norm) as f32).collect(), ids, confidence)
 }
 
 fn range_value(values: &[f64], index: usize, fallback: f64) -> f64 {
@@ -1026,6 +1181,7 @@ fn gate_tags_for_graph(
         let mut redundancy_slots = 2usize;
         for tag in tags {
             let is_core = core_names.contains(&tag.name.to_lowercase());
+            if !is_core && superseded_hypernym(tag, tags, threshold) { continue; }
             if tag.id <= 0 || seen.contains(&tag.id) {
                 continue;
             }
@@ -1836,6 +1992,7 @@ fn solve_dual_fields(
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PipelineDiagnostics {
+    tag_routing: String,
     backend: String,
     runtime_ownership: String,
     epa_ms: f64,
@@ -1950,7 +2107,7 @@ fn run_pipeline(
     let connection = open_readonly(db_path)?;
 
     let epa_started = Instant::now();
-    let epa = analyze_epa(&connection, &input.query_vector, dimensions);
+    let epa = analyze_epa_with_digest(&connection, &input.query_vector, dimensions, &input.config.epa_gate_mode, &mut None);
     let epa_ms = epa_started.elapsed().as_secs_f64() * 1000.0;
 
     let pyramid_started = Instant::now();
@@ -1959,7 +2116,10 @@ fn run_pipeline(
         .map_err(|error| format!("Memo pipeline index lock failed: {}", error))?;
     // P1.2：请求级共享 Tag 向量池——金字塔装载、虫洞共鸣、融合、双场投影共用。
     let mut tag_vectors = TagVectorPool::new();
-    let (pyramid, level_tags, residuals) = analyze_pyramid(
+    let field = if input.config.tag_routing_mode == "warped_ags" && epa.cache_available {
+        crate::warped::TagField::load(&connection, &artifact, dimensions, &mut tag_vectors)?
+    } else { None };
+    let (pyramid, level_tags, residuals) = analyze_pyramid_routed(
         &index_guard,
         &connection,
         &input.query_vector,
@@ -1967,6 +2127,7 @@ fn run_pipeline(
         &input.config,
         &mut tag_vectors,
         Some(&artifact.node_index),
+        field.as_ref().map(|field| (field, &epa)),
     )?;
     let pyramid_ms = pyramid_started.elapsed().as_secs_f64() * 1000.0;
 
@@ -2082,6 +2243,29 @@ fn run_pipeline(
     let observation_handle = runtime.store_query_observation(
         artifact_sig,
         observation,
+        {
+            let explicit_names = input.core_tags.iter().map(|s| s.trim().to_lowercase())
+                .chain(explicit_cores.iter().map(|(_,s)| s.trim().to_lowercase()))
+                .collect();
+            let (differentia_vector, superseded_ids, differentia_confidence) =
+                differentia_direction(&input.query_vector, &level_tags, &input.config, &explicit_names);
+            // Readout-only witness: do not infer a complete focus from a
+            // lexical seed's boosted weight or from a sponsored alias.
+            let query_name = input.query_text.trim().to_lowercase();
+            let exact_focus_id = level_tags.first().and_then(|tags| {
+                tags.iter().filter(|t| !query_name.is_empty()
+                    && t.name.trim().to_lowercase() == query_name
+                    && t.similarity > 0.0 && t.contribution > 0.0)
+                    .max_by(|a, b| a.contribution.total_cmp(&b.contribution)
+                        .then_with(|| b.id.cmp(&a.id)))
+                    .map(|t| t.id)
+            });
+            crate::rivermemo_topology_v3::QueryCalibration {
+                exact_focus_id,
+                differentia_vector, superseded_ids, differentia_confidence,
+                explained_ratio: Some(clamp01(pyramid.total_explained_energy)),
+            }
+        },
         input.query_vector.clone(),
         enhanced_vector_f32.clone(),
         dual_fields.local_vector.clone(),
@@ -2131,6 +2315,7 @@ fn run_pipeline(
         effective_tag_boost,
         propagation_parameters: input.config.spike_routing.clone(),
         diagnostics: PipelineDiagnostics {
+            tag_routing: if field.is_some() { "warped_ags_exact" } else { "cosine" }.into(),
             backend: "rust-unified-memo-pipeline".to_string(),
             runtime_ownership: "vexus-index-instance".to_string(),
             epa_ms,
@@ -2535,6 +2720,8 @@ mod stoploss_gate_tests {
             bridges: vec![],
             basis_count: 0,
             cache_available: false,
+            out_of_domain: 1.0, semantic_explained_ratio: 0.0, in_domain_gate: 0.0,
+            baseline_coverage: 0.0, background_ratio: 0.0,
         }
     }
 
@@ -2591,6 +2778,8 @@ mod lexical_patch_tests {
             bridges: vec![],
             basis_count: 0,
             cache_available: false,
+            out_of_domain: 1.0, semantic_explained_ratio: 0.0, in_domain_gate: 0.0,
+            baseline_coverage: 0.0, background_ratio: 0.0,
         }
     }
 
@@ -2701,6 +2890,8 @@ mod v21_seed_tests {
             bridges: vec![],
             basis_count: 0,
             cache_available: false,
+            out_of_domain: 1.0, semantic_explained_ratio: 0.0, in_domain_gate: 0.0,
+            baseline_coverage: 0.0, background_ratio: 0.0,
         }
     }
 
@@ -2968,6 +3159,8 @@ mod explicit_core_seed_tests {
             bridges: vec![],
             basis_count: 0,
             cache_available: false,
+            out_of_domain: 1.0, semantic_explained_ratio: 0.0, in_domain_gate: 0.0,
+            baseline_coverage: 0.0, background_ratio: 0.0,
         }
     }
 

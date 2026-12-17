@@ -22,6 +22,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { apply, Config as ConfigSchema } from '../lib/index.js'
 import { acquireWorkspace } from '../lib/workspace.js'
+import { excerpt } from '../lib/render.js'
 import { estimateTokens, workspacePaths } from '../lib/runtime.js'
 import { ADAPTIVE_K_POOL_FLOOR } from '../lib/recall.js'
 
@@ -241,7 +242,7 @@ hr('票03-① 膨胀桶：27 篇（复刻 c9f838ba 2→27）→ k 自适应，dr
   /* ═══════════ 验收 ③a：预算绝不突破 + ③b：时延劣化可忽略 ═══════════ */
   const budget = 600
   const budged = await recallWith('ak-budget', { tokenBudget: budget })
-  const recomputed = budged.selected.reduce((sum, c) => sum + estimateTokens(c.body) + estimateTokens(c.title) + 24, 0)
+  const recomputed = budged.selected.reduce((sum, c) => sum + estimateTokens(excerpt(c.body)) + estimateTokens(c.title) + 24, 0)
   const budgetOk = recomputed <= budget && budged.selected.length >= 4
   const truncEvidence = budged.dropped.filter((d) => d.reason === 'truncated-to-first-sentence').length
   /* 时延：同一桶同一查询，自适应开 vs 关（选择阶段差异 = O(1) 纯内存算术；150ms = 噪声地板） */
@@ -258,7 +259,7 @@ hr('票03-① 膨胀桶：27 篇（复刻 c9f838ba 2→27）→ k 自适应，dr
     budgetOk && latencyOk,
     [
       `selected=${budged.selected.length} 条（要求 ≥4：自适应扩条 + 截断共存）；截断保首句=${truncEvidence} 条`,
-      `重算 cost（estimateTokens(body)+title+24 求和）=${recomputed} ≤ ${budget}=${budgetOk ? '✅' : '❌'}`,
+      `重算 cost（estimateTokens(excerpt(body))+title+24 求和）=${recomputed} ≤ ${budget}=${budgetOk ? '✅' : '❌'}`,
       `时延：自适应开 ${tOn}ms vs 关 ${tOff}ms（差 ${Math.abs(tOn - tOff)}ms，阈值 150ms）`,
     ],
   )

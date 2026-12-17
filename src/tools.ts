@@ -30,7 +30,8 @@ import {
 import { cosine, WRITE_EMBED_OPTIONS, WRITE_EMBED_RETRIES, WRITE_EMBED_TIMEOUT_MS } from './embed.js'
 import { formatHealth, healthReport, HUB_RATIO_LIMIT, KV_USAGE, readUsageLedger, recordUsage } from './health.js'
 import { OBSERVATION_CAP, readObservations, recordObservation, summarizeArgs } from './observation.js'
-import { formatVitals, vitalForConsolidation, vitalForCritic, vitalForTool } from './vitals.js'
+import { consolidationCandidates } from './consolidation.js'
+import { measurePairCos, formatVitals, vitalForConsolidation, vitalForCritic, vitalForTool } from './vitals.js'
 import { excerpt } from './render.js'
 import { patrolBucket } from './patrol.js'
 import { setTuning, tuningSnapshot, tuningDefaults, tuningValues } from './tuning.js'
@@ -306,10 +307,16 @@ async function composeReinjection(
   lead: string[],
   bucket: string,
 ): Promise<string> {
-  /* SIGBUS 防护：本函数作为 preamble 在闸外并行在飞——store 读走 readSync 自旋
-   * （不排队，防循环等待死锁）；嵌入 await 天然在闸外（票 03 的并行墙钟优化保留）。 */
-  const freq = await workspace.readSync(() => workspace.store.tagFrequency())
-  const total = await workspace.readSync(() => workspace.store.files().length)
+  /* 崩溃放大器解耦（2026-11-17 22:10 事故）：本函数的 promise 作为 preamble 传入
+   * writeDiaryCore/写节律提醒——sqlite 异常（含瞬时 malformed）一旦上穿，宿主把它当
+   * fatal load failure 处理→整个 dsh-web 退出，桶级故障变全员中断（journalctl 实锤：
+   * composeReinjection→readSync→tagFrequency 抛 malformed→exit 1→systemd 拉起）。
+   * 这里整包降级：读不出就给最小提示，写路径继续走。 */
+  try {
+    /* SIGBUS 防护：本函数作为 preamble 在闸外并行在飞——store 读走 readSync 自旋
+     * （不排队，防循环等待死锁）；嵌入 await 天然在闸外（票 03 的并行墙钟优化保留）。 */
+    const freq = await workspace.readSync(() => workspace.store.tagFrequency())
+    const total = await workspace.readSync(() => workspace.store.files().length)
   const reinjectTop = freq.slice(0, 30).map((t) => `${t.name}×${t.count}`).join(', ') || '(空库)'
   const related = await relatedDiaries(workspace, content)
   const pre = await workspace.readSync(() => healthReport(workspace.store, bucket))
@@ -343,7 +350,16 @@ async function composeReinjection(
     /* N7c：实测唯一真写入重试的根因是 Tag 行写成 `Tags:`——一行成本防一次拒绝往返。 */
     '【写前回注】Tag 行格式 `Tag: 名词, 名词`（Tag 单数无 s）——写成 `Tags:` 会被格式闸门拒绝。',
     ...(mergeHint ? [mergeHint] : []),
-  ].join('\n')
+    ].join('\n')
+  } catch (e) {
+    const msg = String((e as Error)?.message ?? e)
+    return [
+      ...lead,
+      `【写前回注】(降级) 词汇表/相关日记/体检读取失败：${msg.slice(0, 200)}`,
+      '【写前回注】质量四要素：写清——延续什么 / 转折什么 / 因果链 / 教训。',
+      '【写前回注】Tag 行格式 `Tag: 名词, 名词`（单数无 s）；涉教训末尾补「触发条件→动作」。',
+    ].join('\n')
+  }
 }
 
 /* ────────────── memo_recall ────────────── */
@@ -353,13 +369,6 @@ function parseTimeRange(raw: string | undefined): { from: string; to: string } |
   const m = raw.match(/^\s*(\d{4}-\d{2}-\d{2})\s*[~～-]\s*(\d{4}-\d{2}-\d{2})\s*$/)
   if (!m) return null
   return { from: m[1]!, to: m[2]! }
-}
-
-/** 从文件名前缀取日期（语料形如 `2026-09-10-20_10_00 开工：…`）。 */
-function dateOf(path: string): string | null {
-  const base = path.replace(/\\/g, '/').split('/').pop() ?? ''
-  const m = base.match(/^(\d{4}-\d{2}-\d{2})/)
-  return m ? m[1]! : null
 }
 
 /** 未入选明细的上限（与 render.ts 被动块同口径 8 条）：原因用计数，D 号只留给真被剔掉的那几条。 */
@@ -430,7 +439,7 @@ export function formatRecallResult(
     // 只有**显式** `false` 才给全文——那是「深挖」路径，契约里写的正是
     // 「被动注入给线索，细节用 memo_recall 深挖」，而在此之前渲染端无条件
     // 截 120 字，把参数的效果整个盖掉（参数等于不存在）。
-    const body = excerpt(c.body, fullBody ? Number.POSITIVE_INFINITY : 120)
+    const body = fullBody ? excerpt(c.body, Infinity) : c.preview ?? excerpt(c.body, 120)
     if (body) lines.push(`    ${body}`)
   }
   if (outcome.dropped.length > 0) {
@@ -1041,6 +1050,9 @@ export function installTools(
         const k = typeof args.k === 'number' && args.k > 0 ? args.k : config.inject.k
         const options: RecallOptions = {
           mode: rerank ? mode : 'tagmemo',
+          knnOnly: !rerank,
+          hybridEvidence: config.inject.hybridEvidence,
+          timeRange: parseTimeRange(typeof args.timeRange === 'string' ? args.timeRange : undefined),
           k,
           tokenBudget: config.inject.tokenBudget,
           dynamicK: 1,
@@ -1063,22 +1075,7 @@ export function installTools(
           if (resolution.entry.hash !== workspace.paths.hash) target = acquireBucketRuntime(resolution.entry, config)
         }
         const outcome = await target.recall(query, options)
-        // timeRange 过滤保留（在目标桶结果集上做，避免改原生载荷；folder 过滤随真路由消亡）
-        // SIGBUS 防护：recall 的闸已随其返回释放，尾部 chunkOwners 读 + 台账写自行持目标桶闸。
-        const range = parseTimeRange(typeof args.timeRange === 'string' ? args.timeRange : undefined)
         await target.withDb(async () => {
-          if (range) {
-            const owners = target.store.chunkOwners()
-            const keep = (id: number): boolean => {
-              const owner = owners.get(id)
-              if (!owner) return false
-              const d = dateOf(owner.path)
-              return Boolean(d && d >= range.from && d <= range.to)
-            }
-            outcome.candidates = outcome.candidates.filter((c) => keep(c.id))
-            outcome.selected = outcome.selected.filter((c) => keep(c.id))
-            outcome.candidateCount = outcome.candidates.length
-          }
           // 正文长度由 formatRecallResult 按「是否显式 truncate:false」决定；
           // 原来这里也截一次 120，与渲染端叠加后参数永远无效（见其调用点注释）。
           // 使用台账（票 01）：主动补证也是「使用」——只记工具**刻意呈现**的 selected（与被动注入同
@@ -1344,40 +1341,18 @@ export function installTools(
           /* ③ 压缩式遗忘引擎：现算「条件是否可达」（不读守护轮缓存，避免读到陈旧） */
           const files = store.files()
           const cfgCons = config.maintenance.consolidation
-          let maxIdleDays = 0
-          let maxPairCos = 0
-          const stamps: number[] = []
-          for (const e of ledger) {
-            const t = Math.max(e.lastPassiveAt ?? 0, e.lastActiveAt ?? 0)
-            if (t > 0) stamps.push(t)
-          }
-          if (stamps.length > 0) {
-            const newest = Math.max(...stamps)
-            const oldest = Math.min(...stamps)
-            maxIdleDays = (newest - oldest) / 86_400_000
-          }
-          /* 两两最大余弦：只在样本足够算（>1 篇且有条目向量）时算，且限制在 120 篇内防 O(n²) 过慢。 */
-          if (files.length > 1 && files.length <= 120) {
-            const vecs = store
-              .chunks()
-              .map((c) => ({ fileId: c.file_id, v: c.vector }))
-              .filter((x): x is { fileId: number; v: Float32Array } => !!x.v)
-            for (let i = 0; i < vecs.length; i += 1) {
-              for (let j = i + 1; j < vecs.length; j += 1) {
-                if (vecs[i]!.fileId === vecs[j]!.fileId) continue
-                const c = cosine(vecs[i]!.v, vecs[j]!.v)
-                if (c > maxPairCos) maxPairCos = c
-              }
-            }
-          }
+          const pair = measurePairCos(store.chunks())
+          const maxIdleDays = files.reduce((days, file) =>
+            Math.max(days, (now - (Number(file.updated_at) || Number(file.mtime) || now)) / 86_400_000), 0)
           vitals.push(
             vitalForConsolidation({
               totalFiles: files.length,
               maxIdleDays,
-              maxPairCos,
+              ...pair,
               minAgeDays: cfgCons.minAgeDays,
               overlapCosine: cfgCons.overlapCosine,
-              candidates: 0,
+              candidates: pair.maxPairCos === null ? 0 :
+                consolidationCandidates(store, workspace.paths.bucket, cfgCons, now).candidates.length,
             }),
           )
 

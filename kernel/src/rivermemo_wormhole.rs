@@ -1,12 +1,8 @@
-//! Auxiliary evidence from observed wormholes, never a replacement scorer.
-//! Strict global admission enables a separate correction key; baseline scores stay intact.
-//!
-//! P3.5（2026-10-29）自上游 9aa1f67 rust-vexus-lite/src/rivermemo_wormhole.rs 逐字移植；
-//! 唯一差异 = 宿主模块是 topology_scoring（我方读出真身）而非 rivermemo_topology_v3，
-//! `use super::*` 经 topology_scoring 的 use 域拿到 TagVectorPool（crate::memo_vector_pool
-//! 的 HashMap<i64, Arc<[f32]>> 别名，与上游 crate::storage::TagVectorPool 同形）。
+// Adapted from lioensky/VCPToolBox 08d0477 (CC BY-NC-SA 4.0). See ../UPSTREAM.md.
+//! Ordinary Hop-1 proxy readout. Historical XW/RRF fixtures are test-only.
 use super::*;
 
+#[cfg(test)]
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Route {
@@ -18,116 +14,15 @@ pub(super) struct Route {
     vector: Arc<[f32]>,
 }
 
+#[cfg(test)]
 #[derive(Default)]
 pub(super) struct Model {
     pub routes: Vec<Route>,
-    pub eligible_routes: usize,
 }
 
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct GateDecision {
-    source_id: i64,
-    target_id: i64,
-    witness_file_ids: Vec<i64>,
-    accepted: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    refined_evidence: Option<Value>,
-}
 
-pub(super) fn gate(model: &mut Model, connection: &Connection)
-    -> std::result::Result<Vec<GateDecision>, String> {
-    // Global graph evidence, independent of candidate and retrieval scopes.
-    // Two distinct files are repeated association, NOT proof of independence.
-    let mut statement = connection.prepare_cached(
-        "SELECT DISTINCT s.file_id FROM file_tags s
-         JOIN file_tags t ON t.file_id=s.file_id AND t.tag_id=?2
-         WHERE s.tag_id=?1 ORDER BY s.file_id LIMIT 2"
-    ).map_err(|e| format!("prepare wormhole cross gate: {e}"))?;
-    let mut decisions = Vec::new();
-    for route in &model.routes {
-        let rows = statement.query_map(
-            rusqlite::params![route.source_id, route.target_id], |row| row.get::<_, i64>(0)
-        ).map_err(|e| format!("query wormhole cross gate: {e}"))?;
-        let files = rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| format!("decode wormhole cross gate: {e}"))?;
-        decisions.push(GateDecision {
-            source_id: route.source_id, target_id: route.target_id,
-            accepted: files.len() >= 2, witness_file_ids: files, refined_evidence: None,
-        });
-    }
-    model.routes.retain(|route| decisions.iter().any(|d|
-        d.source_id == route.source_id && d.target_id == route.target_id && d.accepted));
-    Ok(decisions)
-}
-
-pub(super) fn refine(model: &mut Model, decisions: &mut [GateDecision],
-    connection: &Connection, input: &NativeInput)
-    -> std::result::Result<(), String> {
-    const FILE_LIMIT: usize = 128;
-    const TAG_LIMIT: usize = 128;
-    let focus: HashSet<i64> = input.query_state.field_provenance.iter()
-        .filter(|p| p.hop == 0 && matches!(p.source_type.as_str(), "core" | "lexical_seed"))
-        .map(|p| p.id).collect();
-    let mut files_query = connection.prepare_cached(
-        "SELECT DISTINCT s.file_id, f.checksum FROM file_tags s
-         JOIN file_tags t ON t.file_id=s.file_id AND t.tag_id=?2
-         JOIN files f ON f.id=s.file_id
-         WHERE s.tag_id=?1 ORDER BY s.file_id LIMIT 129"
-    ).map_err(|e| e.to_string())?;
-    let mut tags_query = connection.prepare_cached(
-        "SELECT DISTINCT tag_id FROM file_tags WHERE file_id=?1 ORDER BY tag_id LIMIT 129"
-    ).map_err(|e| e.to_string())?;
-    for decision in decisions.iter_mut().filter(|d| d.accepted) {
-        let files = files_query.query_map(
-            rusqlite::params![decision.source_id, decision.target_id],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
-        ).map_err(|e| e.to_string())?.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| e.to_string())?;
-        let mut truncated = files.len() > FILE_LIMIT;
-        let mut evidence = Vec::new();
-        for (id, checksum) in files.into_iter().take(FILE_LIMIT) {
-            let tags = tags_query.query_map([id], |r| r.get::<_, i64>(0))
-                .map_err(|e| e.to_string())?.collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|e| e.to_string())?;
-            truncated |= tags.len() > TAG_LIMIT;
-            evidence.push((id, checksum, tags.into_iter().take(TAG_LIMIT).collect::<HashSet<_>>()));
-        }
-        let mut witness = None;
-        if !truncated {
-            'pairs: for (i, left) in evidence.iter().enumerate() {
-                for right in evidence.iter().skip(i + 1) {
-                    let (Some(a), Some(b)) = (&left.1, &right.1) else { continue };
-                    if a.is_empty() || b.is_empty() || a == b { continue; }
-                    let other_focus = focus.iter().copied().filter(|id|
-                        *id != decision.source_id && *id != decision.target_id
-                        && (left.2.contains(id) || right.2.contains(id))).min();
-                    let Some(anchor) = other_focus else { continue };
-                    let bridge = left.2.intersection(&right.2).copied().filter(|id|
-                        *id != decision.source_id && *id != decision.target_id
-                        && !focus.contains(id)).min();
-                    if let Some(bridge) = bridge {
-                        witness = Some(serde_json::json!({
-                            "fileIds": [left.0, right.0], "focusId": anchor,
-                            "bridgeTagId": bridge, "differentChecksums": true
-                        }));
-                        break 'pairs;
-                    }
-                }
-            }
-        }
-        decision.accepted = witness.is_some();
-        decision.refined_evidence = Some(serde_json::json!({
-            "witness": witness, "truncated": truncated,
-            "examinedFiles": evidence.len(), "fileLimit": FILE_LIMIT, "tagLimit": TAG_LIMIT,
-            "note": "cross-file association; different checksums do not prove independence"
-        }));
-    }
-    model.routes.retain(|r| decisions.iter().any(|d|
-        d.source_id == r.source_id && d.target_id == r.target_id && d.accepted));
-    Ok(())
-}
-
+// Legacy additive readout retained only for regression tests.
+#[cfg(test)]
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Readout {
@@ -143,6 +38,7 @@ pub(super) struct Readout {
     pub location: String,
 }
 
+#[cfg(test)]
 pub(super) fn build(input: &NativeInput, vectors: &TagVectorPool, artifact: &NativeArtifact) -> Model {
     // Use the same denominator as the observation display: maximum observed
     // positive raw flow, not a candidate-pool statistic or a second saturation.
@@ -178,11 +74,11 @@ pub(super) fn build(input: &NativeInput, vectors: &TagVectorPool, artifact: &Nat
     routes.sort_by(|a, b| b.flow.total_cmp(&a.flow)
         .then_with(|| a.source_id.cmp(&b.source_id))
         .then_with(|| a.target_id.cmp(&b.target_id)));
-    let eligible_routes = routes.len();
     routes.truncate(input.config.maximum_river_edges.max(1));
-    Model { routes, eligible_routes }
+    Model { routes }
 }
 
+#[cfg(test)]
 pub(super) fn evaluate(model: &Model, curve: &Curve, artifact: &NativeArtifact) -> Readout {
     let mut output = Readout {
         available: !model.routes.is_empty(),
@@ -226,6 +122,7 @@ pub(super) struct Correction {
     pub relative_flow: f64,
 }
 
+#[cfg(test)]
 pub(super) fn correction(model: &Model, curve: &Curve, input: &NativeInput,
     omega: &OmegaOutput) -> Correction {
     let mut best = Correction::default();
@@ -255,11 +152,7 @@ pub(super) fn correction(model: &Model, curve: &Curve, input: &NativeInput,
     best
 }
 
-pub(super) fn compare(a: &Correction, b: &Correction) -> Ordering {
-    b.eligible.cmp(&a.eligible)
-        .then_with(|| b.evidence.total_cmp(&a.evidence))
-}
-
+#[cfg(test)]
 pub(super) fn augment(item: &mut ScoredWork, readout: &Readout,
     omega: &OmegaOutput, config: &NativeConfig) {
     if !readout.available || readout.score <= 0.0 { return; }
@@ -353,70 +246,87 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod gate_regressions {
-    use super::*;
 
-    fn model() -> Model {
-        Model { eligible_routes: 1, routes: vec![Route {
-            source_id: 1, target_id: 2, flow: 1.0, relative_flow: 1.0,
-            vector: Arc::from(vec![0.0_f32, 1.0]),
-        }] }
-    }
-
-    #[test]
-    fn refined_requires_distinct_content_bridge_and_another_explicit_focus() {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE file_tags(file_id INTEGER, tag_id INTEGER);
-            CREATE INDEX tags_lookup ON file_tags(tag_id,file_id);
-            CREATE TABLE files(id INTEGER PRIMARY KEY, checksum TEXT);
-            INSERT INTO files VALUES (10,'same'),(11,'same');
-            INSERT INTO file_tags VALUES (10,1),(10,2),(10,3),(10,9),
-                (11,1),(11,2),(11,9);").unwrap();
-        let input: NativeInput = serde_json::from_value(serde_json::json!({
-            "query": {"vector": [1,0]}, "queryState": {"fieldProvenance": [
-                {"id":1,"hop":0,"sourceType":"lexical_seed"},
-                {"id":3,"hop":0,"sourceType":"lexical_seed"}
-            ]}
-        })).unwrap();
-        let check = |db: &Connection| {
-            let mut m = model();
-            let mut d = gate(&mut m, db).unwrap();
-            refine(&mut m, &mut d, db, &input).unwrap();
-            d[0].accepted
-        };
-        assert!(!check(&db), "same content cannot qualify");
-        db.execute("UPDATE files SET checksum='different' WHERE id=11", []).unwrap();
-        assert!(check(&db));
-        db.execute("DELETE FROM file_tags WHERE file_id=11 AND tag_id=9", []).unwrap();
-        assert!(!check(&db), "route endpoints cannot act as third-tag witness");
-        db.execute("INSERT INTO file_tags VALUES (11,9)", []).unwrap();
-        db.execute("DELETE FROM file_tags WHERE tag_id=3", []).unwrap();
-        assert!(!check(&db), "implicit context alone cannot qualify");
-    }
-
-    #[test]
-    fn global_gate_counts_distinct_files_not_rows() {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE file_tags(file_id INTEGER, tag_id INTEGER);
-            CREATE INDEX tags_lookup ON file_tags(tag_id,file_id);
-            INSERT INTO file_tags VALUES (10,1),(10,2),(10,2),(11,1);").unwrap();
-        let mut single = model();
-        let decisions = gate(&mut single, &db).unwrap();
-        assert!(!decisions[0].accepted);
-        assert_eq!(decisions[0].witness_file_ids, vec![10]);
-        assert!(single.routes.is_empty());
-        db.execute("INSERT INTO file_tags VALUES (11,2)", []).unwrap();
-        let mut both = model();
-        assert!(gate(&mut both, &db).unwrap()[0].accepted);
-        assert_eq!(both.routes.len(), 1);
-        // Admission has no candidate/retrieval-scope argument: witnesses belong
-        // to the global file-tag graph, not the returned candidate pool.
-        assert_eq!(both.routes[0].target_id, 2);
-    }
+pub(super) fn apply_ordinary_proxy(
+    work: &mut [ScoredWork], input: &NativeInput, omega: &OmegaOutput, artifact: &NativeArtifact,
+) -> HashMap<i64, Value> {
+    apply_proxy_impl(work, input, omega, artifact, |_| Correction::default())
 }
 
-/// `work` must already be sorted by the untouched baseline comparator.
+// Keep historical scoring fixtures executable without compiling legacy route logic into release.
+#[cfg(test)]
+fn apply_unified_bonus(
+    work: &mut [ScoredWork], model: &Model, input: &NativeInput,
+    omega: &OmegaOutput, artifact: &NativeArtifact,
+) -> HashMap<i64, Value> {
+    apply_proxy_impl(work, input, omega, artifact, |curve| correction(model, curve, input, omega))
+}
+
+fn apply_proxy_impl(
+    work: &mut [ScoredWork], input: &NativeInput, omega: &OmegaOutput, artifact: &NativeArtifact,
+    historical_correction: impl Fn(&Curve) -> Correction,
+) -> HashMap<i64, Value> {
+    let explicit: HashSet<i64> = input.query_state.field_provenance.iter()
+        .filter(|p| p.hop == 0 && matches!(p.source_type.as_str(), "core" | "lexical_seed"))
+        .map(|p| p.id).collect();
+    let hops: HashMap<i64, i64> = input.query_state.river_nodes.iter()
+        .map(|n| (n.id,n.hop)).collect();
+    let gate = omega.omega.powf(input.config.omega_gamma.max(0.0));
+    let cap = positive(input.config.topology_bonus_cap);
+    let mut traces = HashMap::new();
+    for item in work {
+        let xw = historical_correction(&item.curve);
+        let mut proxy = 0.0_f64;
+        let mut proxy_edge = None;
+        if input.query_state.complete_observation {
+            for edge in &input.query_state.river_edges {
+                if edge.wormhole || edge.immediate_return
+                    || !explicit.contains(&edge.source_id)
+                    || hops.get(&edge.target_id) != Some(&1)
+                    || positive(edge.flow) == 0.0 { continue; }
+                let conductance = artifact.edge_weight(edge.source_id, edge.target_id);
+                let Some(&source) = artifact.node_index.get(&edge.source_id) else { continue };
+                let row = artifact.row_offsets[source]..artifact.row_offsets[source+1];
+                let total: f64 = row.clone().map(|i| positive(artifact.weights[i])).sum();
+                let strongest = row.map(|i| positive(artifact.weights[i])).fold(0.0_f64,f64::max);
+                if conductance <= 0.0 || conductance < 0.5 * strongest || total <= 0.0 { continue; }
+                let closure = item.curve.tags.iter().filter(|t| t.id == edge.target_id)
+                    .map(|t| t.chunk_cosine).fold(0.0_f64, f64::max);
+                let evidence = clamp01(conductance / total) * closure * gate;
+                if evidence > proxy {
+                    proxy = evidence;
+                    proxy_edge = Some((edge.source_id, edge.target_id));
+                }
+            }
+        }
+        let transport = cap * proxy.max(xw.evidence);
+        // Rebuild from immutable raw evidence, not the previous merged result.
+        // Noisy-OR is a bounded complement operator, not an independence claim.
+        let previous = (item.v2_bonus * gate).min(positive(cap - item.path_bonus));
+        let merged = if transport <= 0.0 { previous }
+        else if previous <= 0.0 { transport }
+        else if cap > 0.0 {
+            cap * (1.0 - (1.0 - clamp01(previous / cap))
+                * (1.0 - clamp01(transport / cap)))
+        } else { 0.0 };
+        item.gated_bonus = merged.min(positive(cap - item.path_bonus));
+        item.final_score = clamp01(item.pure_score + item.path_bonus
+            + item.gated_bonus + item.anchor_bonus);
+        item.ranking_score = item.final_score;
+        // Only the optional topology trace consumes this JSON; score clipping
+        // and ranking use the numeric fields above directly.
+        if !input.include_trace { continue; }
+        traces.insert(item.curve.id, serde_json::json!({
+            "mode":"continuous-shared-topology-budget", "active": xw.eligible || proxy > 0.0,
+            "wormhole":xw, "proxyEvidence":proxy, "proxyEdge":proxy_edge,
+            "previousGraphBonus":previous, "transportRequested":transport,
+            "appliedGraphBonus":item.gated_bonus, "finalScore":item.final_score
+        }));
+    }
+    traces
+}
+/// Historical B scorer, available only to document the retired contract.
+#[cfg(test)]
 pub(super) fn fuse_rrf(work: &mut [ScoredWork], model: &Model,
     input: &NativeInput, omega: &OmegaOutput) -> HashMap<i64, Value> {
     const K: f64 = 60.0;
@@ -429,11 +339,14 @@ pub(super) fn fuse_rrf(work: &mut [ScoredWork], model: &Model,
             .fold(0.0_f64, f64::max)
     };
     let mut traces = HashMap::new();
+    for item in work.iter_mut() {
+        item.ranking_score = item.final_score;
+    }
     if reference <= 0.0 || work.is_empty() { return traces; }
     let mut contributions = vec![0.0_f64; work.len()];
     let mut winners = vec![Value::Null; work.len()];
     for route in &model.routes {
-        let single = Model { routes: vec![route.clone()], eligible_routes: 1 };
+        let single = Model { routes: vec![route.clone()] };
         let mut ranked: Vec<(usize, Correction)> = work.iter().enumerate()
             .filter_map(|(i, item)| {
                 let evidence = correction(&single, &item.curve, input, omega);
@@ -460,15 +373,251 @@ pub(super) fn fuse_rrf(work: &mut [ScoredWork], model: &Model,
     for (i, item) in work.iter_mut().enumerate() {
         let baseline = item.final_score;
         let baseline_rrf = 1.0 / (K + (i + 1) as f64);
-        if active { item.final_score = baseline_rrf + contributions[i]; }
+        item.ranking_score = if active { baseline_rrf + contributions[i] } else { baseline };
         traces.insert(item.curve.id, serde_json::json!({
             "active": active, "k": K, "baselineRank": i + 1,
             "baselineScore": baseline, "baselineContribution": baseline_rrf,
             "wormholeContribution": contributions[i], "winner": winners[i],
-            "fusedScore": item.final_score,
+            "fusedScore": item.ranking_score,
             "referenceMode": if ordinary_max > 0.0 { "maximum-observed-ordinary-flow" }
                 else { "maximum-observed-flow-no-ordinary-edge" }
         }));
     }
     traces
+}
+
+#[cfg(test)]
+mod score_contract_fixture_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn candidate(id: i64, baseline: f64, eligible: bool) -> ScoredWork {
+        ScoredWork {
+            curve: Curve {
+                id, file_id: id,
+                tags: if eligible { vec![TagData { id: 2, name: "synthetic-target".into(),
+                    position: 0, vector: Arc::from(vec![1.0_f32,0.0]), chunk_cosine: 1.0 }] } else { vec![] },
+                chunk_vector: Arc::from(if eligible { vec![1.0_f32,0.0] } else { vec![0.0_f32,1.0] }),
+                query_score: baseline, denoised_score: baseline, local_score: baseline,
+                transfer_score: baseline, bm25_score: 0.0, time_score: 0.0,
+                anchor_score: 0.0, union_score: baseline, union_rank: id as usize, sources: vec![],
+            },
+            geometry: GeometryOutput::default(), topology: TopologyOutput::default(),
+            observables: ObservableOutput::default(), pure_score: baseline, field_score: baseline,
+            field_resonance_bonus: 0.0, graph_score: 0.0, direct_evidence: 0.0,
+            role: String::new(), anchor: AnchorOutput::default(), v2_bonus: 0.0,
+            gated_bonus: 0.0, path_bonus: 0.0, anchor_bonus: 0.0,
+            final_score: baseline, ranking_score: -1.0,
+        }
+    }
+
+    #[test]
+    fn public_dataset_preserves_rrf_order_and_candidate_quality_scores() {
+        let fixture: Value = serde_json::from_str(include_str!("../tests/fixtures/rrf_score_contract.json")).unwrap();
+        let omega_value = fixture["omega"].as_f64().unwrap();
+        let omega = OmegaOutput { omega: omega_value, omega_edge: 1.0, omega_emerge: 1.0,
+            omega_flow: 1.0, regime: "dense".into(), active_edges: 3,
+            seed_nodes: 1, reached_nodes: 3, emergent_nodes: 2, complete_observation: true };
+        for scenario in fixture["scenarios"].as_array().unwrap() {
+            for trace in [true, false] {
+                let ordinary = scenario["ordinaryFlow"].as_f64().unwrap();
+                let flows: Vec<f64> = scenario["flows"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+                let mut edges = vec![];
+                if ordinary > 0.0 {
+                    edges.push(json!({"sourceId":1,"targetId":4,"flow":ordinary,"wormhole":false}));
+                    edges.push(json!({"sourceId":1,"targetId":1,"flow":99,"wormhole":false}));
+                    edges.push(json!({"sourceId":4,"targetId":1,"flow":88,"wormhole":false,"immediateReturn":true}));
+                }
+                for flow in &flows { edges.push(json!({"sourceId":1,"targetId":2,"flow":flow,"wormhole":true})); }
+                let mut input: NativeInput = serde_json::from_value(json!({
+                    "query":{"vector":[1,0]}, "queryState":{"completeObservation":true,
+                    "fieldProvenance":[{"id":1,"hop":0,"sourceType":"core"}],"riverEdges":edges}
+                })).unwrap();
+                input.include_trace = trace;
+                let model = Model { routes: flows.iter().map(|flow| Route {
+                    source_id: 1, target_id: 2, flow: *flow, relative_flow: 1.0,
+                    vector: Arc::from(vec![1.0_f32,0.0]),
+                }).collect() };
+                let mut items: Vec<_> = fixture["candidates"].as_array().unwrap().iter().map(|c|
+                    candidate(c["id"].as_i64().unwrap(), c["baseline"].as_f64().unwrap(), c["eligible"].as_bool().unwrap())).collect();
+                let baseline: Vec<_> = items.iter().map(|c| c.final_score.to_bits()).collect();
+                let diagnostics = fuse_rrf(&mut items, &model, &input, &omega);
+                let reference = scenario["reference"].as_f64().unwrap();
+                let active = !flows.is_empty();
+                let weight = if active {
+                    flows.iter().copied().fold(0.0_f64, f64::max) / reference
+                        * omega_value.powf(input.config.omega_gamma.max(0.0))
+                } else { 0.0 };
+                for (i,item) in items.iter().enumerate() {
+                    assert_eq!(item.final_score.to_bits(), baseline[i]);
+                    let expected = if active { 1.0/(61+i) as f64
+                        + if i > 0 { weight/(60+i) as f64 } else { 0.0 }
+                    } else { item.final_score };
+                    assert!((item.ranking_score-expected).abs() <= 1e-15, "{}", scenario["name"]);
+                    if reference > 0.0 {
+                        assert_eq!(diagnostics[&item.curve.id]["fusedScore"], json!(item.ranking_score));
+                    }
+                }
+                items.sort_by(|a,b| b.ranking_score.total_cmp(&a.ranking_score));
+                assert_eq!(json!(items.iter().map(|c| c.curve.id).collect::<Vec<_>>()), scenario["expectedOrder"]);
+                assert_eq!(items.iter().filter(|c| c.final_score >= fixture["threshold"].as_f64().unwrap()).count(), 2);
+                assert_eq!(items.iter().find(|c| c.curve.id==10).unwrap().final_score, 0.4);
+            }
+        }
+        assert!(fuse_rrf(&mut [], &Model::default(),
+            &serde_json::from_value(json!({"query":{"vector":[1,0]},"queryState":{}})).unwrap(), &omega).is_empty());
+    }
+
+    #[test]
+    fn unified_score_closes_and_does_not_depend_on_unrelated_candidates() {
+        let input: NativeInput = serde_json::from_value(json!({
+            "query":{"vector":[1,0]}, "queryState":{
+                "completeObservation":true,
+                "fieldProvenance":[{"id":1,"hop":0,"sourceType":"core"}]
+            }
+        })).unwrap();
+        let omega = OmegaOutput { omega:1.0, omega_edge:1.0, omega_emerge:1.0,
+            omega_flow:1.0, regime:"dense".into(), active_edges:1,
+            seed_nodes:1,reached_nodes:2,emergent_nodes:1,complete_observation:true };
+        let model = Model { routes:vec![Route {
+            source_id:1,target_id:2,flow:1.0,relative_flow:1.0,
+            vector:Arc::from(vec![1.0_f32,0.0]),
+        }] };
+        let mut work = vec![candidate(1,0.5,true)];
+        apply_unified_bonus(&mut work,&model,&input,&omega,&NativeArtifact::default());
+        let score = work[0].final_score;
+        assert!(score > 0.5);
+        assert_eq!(score.to_bits(),work[0].ranking_score.to_bits());
+        assert!(work[0].path_bonus+work[0].gated_bonus <= input.config.topology_bonus_cap);
+        work.push(candidate(2,0.9,false));
+        apply_unified_bonus(&mut work,&model,&input,&omega,&NativeArtifact::default());
+        assert_eq!(score.to_bits(),work[0].final_score.to_bits());
+        assert_eq!(work[1].final_score,0.9);
+    }
+
+    #[test]
+    fn unified_trace_is_optional_and_preserves_score_bits() {
+        let mut input: NativeInput = serde_json::from_value(json!({
+            "query":{"vector":[1,0]}, "queryState":{
+                "completeObservation":true,
+                "fieldProvenance":[{"id":1,"hop":0,"sourceType":"core"}],
+                "riverNodes":[{"id":1,"hop":0},{"id":2,"hop":1}],
+                "riverEdges":[{"sourceId":1,"targetId":2,"flow":0.1}]
+            }
+        })).unwrap();
+        let omega = compute_omega(&input);
+        let graph = NativeArtifact {
+            node_ids:vec![1,2], node_index:HashMap::from([(1,0),(2,1)]),
+            row_offsets:vec![0,1,1], targets:vec![1], weights:vec![0.4],
+            ..NativeArtifact::default()
+        };
+        let model = Model { routes:vec![Route {
+            source_id:1,target_id:2,flow:1.0,relative_flow:0.625,
+            vector:Arc::from(vec![1.0_f32,0.0]),
+        }] };
+        let mut expected = None;
+        for trace in [true, false] {
+            input.include_trace = trace;
+            let mut work = vec![candidate(1,0.5,true),candidate(2,0.5,false)];
+            work[0].v2_bonus = 0.013;
+            let traces = apply_unified_bonus(&mut work,&model,&input,&omega,&graph);
+            assert_eq!(traces.len(), if trace { work.len() } else { 0 });
+            let bits = work.iter().map(|item| (item.curve.id,
+                item.gated_bonus.to_bits(), item.final_score.to_bits(), item.ranking_score.to_bits()))
+                .collect::<Vec<_>>();
+            if trace {
+                for item in &work {
+                    assert_eq!(traces[&item.curve.id]["finalScore"].as_f64().unwrap().to_bits(),
+                        item.final_score.to_bits());
+                }
+                expected = Some(bits);
+            } else {
+                assert_eq!(&bits, expected.as_ref().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn complementary_graph_and_transport_are_bounded_and_idempotent() {
+        let input: NativeInput = serde_json::from_value(json!({
+            "query":{"vector":[1,0]}, "queryState":{
+                "completeObservation":true,
+                "fieldProvenance":[{"id":1,"hop":0,"sourceType":"core"}]
+            }
+        })).unwrap();
+        let omega = OmegaOutput { omega:1.0, omega_edge:1.0, omega_emerge:1.0,
+            omega_flow:1.0, regime:"dense".into(), active_edges:1,
+            seed_nodes:1,reached_nodes:2,emergent_nodes:1,complete_observation:true };
+        let model = Model { routes:vec![Route {
+            source_id:1,target_id:2,flow:1.0,relative_flow:0.625,
+            vector:Arc::from(vec![1.0_f32,0.0]),
+        }] };
+        let mut work=vec![candidate(1,0.5,true)];
+        let cap=input.config.topology_bonus_cap;
+        work[0].v2_bonus=0.5*cap;
+        work[0].gated_bonus=0.5*cap;
+        apply_unified_bonus(&mut work,&model,&input,&omega,&NativeArtifact::default());
+        assert!((work[0].gated_bonus-cap*0.8125).abs()<1e-14);
+        let bits=work[0].final_score.to_bits();
+        for _ in 0..5 {
+            apply_unified_bonus(&mut work,&model,&input,&omega,&NativeArtifact::default());
+            assert_eq!(work[0].final_score.to_bits(),bits);
+            assert_eq!(work[0].ranking_score.to_bits(),bits);
+        }
+        work[0].path_bonus=0.75*cap;
+        apply_unified_bonus(&mut work,&model,&input,&omega,&NativeArtifact::default());
+        assert!(work[0].path_bonus+work[0].gated_bonus<=cap);
+        let mut empty=vec![candidate(2,0.5,false)];
+        empty[0].v2_bonus=0.013;
+        apply_unified_bonus(&mut empty,&Model::default(),&input,&omega,&NativeArtifact::default());
+        assert_eq!(empty[0].gated_bonus.to_bits(),0.013_f64.to_bits());
+    }
+
+    #[test]
+    fn ordinary_proxy_requires_real_forward_hop_one_and_shares_budget() {
+        let mut input: NativeInput = serde_json::from_value(json!({
+            "query":{"vector":[1,0]}, "queryState":{
+                "completeObservation":true,
+                "fieldProvenance":[{"id":1,"hop":0,"sourceType":"core"}],
+                "riverNodes":[{"id":1,"hop":0},{"id":2,"hop":1}],
+                "riverEdges":[{"sourceId":1,"targetId":2,"flow":0.1}]
+            }
+        })).unwrap();
+        let omega = OmegaOutput { omega:1.0, omega_edge:1.0, omega_emerge:1.0,
+            omega_flow:1.0, regime:"dense".into(), active_edges:1,
+            seed_nodes:1,reached_nodes:2,emergent_nodes:1,complete_observation:true };
+        let graph = NativeArtifact {
+            node_ids:vec![1,2], node_index:HashMap::from([(1,0),(2,1)]),
+            row_offsets:vec![0,1,1], targets:vec![1], weights:vec![0.4],
+            ..NativeArtifact::default()
+        };
+        let score = |input: &NativeInput, graph: &NativeArtifact, omega: &OmegaOutput| {
+            let mut items = vec![candidate(1,0.5,true)];
+            apply_ordinary_proxy(&mut items,input,omega,graph);
+            assert_eq!(items[0].ranking_score,items[0].final_score);
+            assert!(items[0].path_bonus+items[0].gated_bonus <= input.config.topology_bonus_cap);
+            items[0].final_score
+        };
+        assert!(score(&input,&graph,&omega)>0.5);
+        assert_eq!(score(&input,&NativeArtifact::default(),&omega),0.5);
+        input.query_state.river_edges[0].immediate_return=true;
+        assert_eq!(score(&input,&graph,&omega),0.5);
+        input.query_state.river_edges[0].immediate_return=false;
+        input.query_state.river_nodes[1].hop=2;
+        assert_eq!(score(&input,&graph,&omega),0.5);
+        input.query_state.river_nodes[1].hop=1;
+        let mut zero=omega.clone();
+        zero.omega=0.0;
+        assert_eq!(score(&input,&graph,&zero),0.5);
+    }
+
+    #[test]
+    fn inactive_keys_keep_complete_baseline_tie_order() {
+        let input: NativeInput = serde_json::from_value(json!({"query":{"vector":[1,0]},"queryState":{}})).unwrap();
+        let omega = compute_omega(&input);
+        let mut items = vec![candidate(30,0.6,false),candidate(10,0.6,false),candidate(20,0.6,false)];
+        fuse_rrf(&mut items,&Model::default(),&input,&omega);
+        items.sort_by(|a,b| b.ranking_score.total_cmp(&a.ranking_score));
+        assert_eq!(items.iter().map(|c|c.curve.id).collect::<Vec<_>>(),vec![30,10,20]);
+    }
 }

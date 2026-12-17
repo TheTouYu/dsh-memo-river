@@ -19,7 +19,7 @@
 //!   局部 direct_axes_core(keep_basis=false)（只要残差），全局 anchored_gs(keep_basis=true)。
 //! - coverage 分块归约：128 一块块内累加、跨块串行合并（上游 par_chunks(128)+collect+for；我方无 rayon，
 //!   用 chunks(128) 复刻同一边界与合并顺序——f64 分块合并与全串行位级不同，边界必须一致）。
-//! - ALGORITHM=unified_geometry_ags_t4_cached_reorth、epaAlgorithm=ags-global-star-t4-cached-reorth
+//! - ALGORITHM=unified_geometry_cone_t6_ags_selected_qr_nnls、epaAlgorithm=ags-global-star-t4-cached-reorth
 //!   （以 9aa1f67 源码 :383/:899 为准；README §4.3 写 v4 是文档措辞，源码常量仍是 t4）。
 //! 不随移植（我方本地约定，见 kernel/docs/）：
 //! - workspace handoff（storage::memo_workspace_slot / workspace::SnapshotKey / handoff.offer）：
@@ -38,7 +38,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const ALGORITHM: &str = "unified_geometry_ags_t4_cached_reorth";
+const ALGORITHM: &str = "unified_geometry_cone_t6_ags_selected_qr_nnls";
 
 pub(crate) struct AgsTrace {
     pub(crate) picked: Vec<(i64, f64)>,
@@ -833,7 +833,7 @@ impl GeometryTask {
             .enumerate()
             .map(|(i, id)| {
                 let mut result = LocalResult { id: *id, status: "failed", count: 0, residual: 1.0 };
-                let Some(target_slot) = vectors.slot(id) else { return result };
+                let Some(target_slot) = vectors.slot(id) else { return Ok(result) };
                 let target = vectors.get_by_slot(target_slot);
                 let end = offsets[i + 1].min(offsets[i] + max_neighbors);
                 let neighbors = &edges[offsets[i]..end];
@@ -859,7 +859,7 @@ impl GeometryTask {
                 result.count = candidates.len();
                 if result.count < min_neighbors {
                     result.status = "insufficient_neighbors";
-                    return result;
+                    return Ok(result);
                 }
                 let trace = direct_axes_core(
                     AgsTarget::Explain(target),
@@ -871,11 +871,19 @@ impl GeometryTask {
                     min_gain,
                     false,
                 );
-                result.residual = trace.residual_norm.unwrap_or(1.0).clamp(0.0, 1.0);
+                // Cone-AGS fits the original selected generators, not the orthogonal axes.
+                let selected: Vec<_> = trace.picked.iter().map(|(selected_id, _)| {
+                    let slot = candidates.iter().position(|c| c.id == *selected_id)
+                        .expect("AGS returned an unknown candidate");
+                    (*selected_id, refs[slot])
+                }).collect();
+                let cone = crate::memo_nnls::solve_qr_f64(target, &selected)
+                    .map_err(|error| format!("Local Cone-AGS Tag {id}: {error}"))?;
+                result.residual=cone.diagnostics.residual_ratio.sqrt().clamp(0.0,1.0);
                 result.status = "computed";
-                result
+                Ok(result)
             })
-            .collect();
+            .collect::<std::result::Result<_, String>>()?;
         let local_ms = started.elapsed().as_secs_f64() * 1000.0 - load_ms;
 
         // ── 全局 Span 相：星团中心化 + 膝点截断 ──
@@ -1488,7 +1496,7 @@ mod task_tests {
             config_json: r#"{"forceRecompute":true,"global":{"minSupport":0,"residualExponent":0,"kSem":2}}"#.into(),
         };
         let first = task.run().unwrap();
-        assert_eq!(first.algorithm_version, "unified_geometry_ags_t4_cached_reorth");
+        assert_eq!(first.algorithm_version, "unified_geometry_cone_t6_ags_selected_qr_nnls");
         assert_eq!(first.vector_fallback_count, 6);
         assert!(first.k_eff > 0);
         assert!(first.coverage.windows(2).all(|w| w[0] <= w[1]));

@@ -83,7 +83,7 @@ try {
   const stub = REAL_EMBED ? null : await startEmbedStub('hash')
   const config = ConfigSchema({
     native: { vcpRoot: VCP },
-    ...(stub ? { embed: { apiUrl: stub.url, apiKey: 'stub' }, inject: { gateThreshold: 0.2 } } : {}),
+    ...(stub ? { embed: { apiUrl: stub.url, apiKey: 'stub', dimension: 3072 }, inject: { gateThreshold: 0.2 } } : {}),
   })
   const h = createMockCtx()
   await apply(h.ctx, config)
@@ -111,7 +111,7 @@ try {
     const content = `${title}\n\n${body}\n\nTag: ${tags}`
     const text = await writeWithRetry(ws, { content, newTagReason: '自建自净测试桶首写：词汇表从零建立' })
     if (!/已写入 D\d+/.test(text)) {
-      line(`❌ 写入失败（${ws}）：${text.slice(0, 300)}`)
+      line(`❌ 写入失败（${ws}）：${text.slice(-400)}`)
       process.exit(2)
     }
   }
@@ -119,14 +119,13 @@ try {
   const wsB = acquireWorkspace(WS_B, config)
   const hashB = workspacePaths(WS_B).hash
   /* SIGBUS 闸适配（2026-09-29）：建桶写入的 native 异步可能仍在飞——裸 store 读前先收干两桶。 */
-  await Promise.all([wsA.withDb(async () => {}), wsB.withDb(async () => {})])
-  line(`\n建桶完成：A=${wsA.paths.bucket}@${wsA.paths.hash}（${wsA.store.files().length} 篇）` +
-    `  B=${wsB.paths.bucket}@${wsB.paths.hash}（${wsB.store.files().length} 篇）`)
+  line(`\n建桶完成：A=${wsA.paths.bucket}@${wsA.paths.hash}（${await wsA.readSync(() => wsA.store.files().length)} 篇）` +
+    `  B=${wsB.paths.bucket}@${wsB.paths.hash}（${await wsB.readSync(() => wsB.store.files().length)} 篇）`)
 
   /* ── FR-4 基线：两桶台账快照 ── */
-  const ledgerA0 = wsA.store.kvGet(KV_USAGE)
-  const ledgerB0 = wsB.store.kvGet(KV_USAGE)
-  const activeB0 = new Map(readUsageLedger(wsB.store))
+  const ledgerA0 = await wsA.readSync(() => wsA.store.kvGet(KV_USAGE))
+  const ledgerB0 = await wsB.readSync(() => wsB.store.kvGet(KV_USAGE))
+  const activeB0 = new Map(await wsB.readSync(() => readUsageLedger(wsB.store)))
 
   /* ── FR-1 跨桶：A 会话查 B 桶 ── */
   const r1 = String(await memoRecall.execute({ query: '布料模拟 褶皱 自碰撞 厚度 迭代次数', folder: 'routeB' }, execStub(WS_A)))
@@ -137,9 +136,9 @@ try {
   ])
 
   /* ── FR-4 台账足迹在目标桶 ── */
-  const activeB1 = readUsageLedger(wsB.store)
+  const activeB1 = await wsB.readSync(() => readUsageLedger(wsB.store))
   const gained = [...activeB1.entries()].filter(([id, e]) => e.active > (activeB0.get(id)?.active ?? 0))
-  const aUnchanged = wsA.store.kvGet(KV_USAGE) === ledgerA0
+  const aUnchanged = await wsA.readSync(() => wsA.store.kvGet(KV_USAGE)) === ledgerA0
   check('FR-4', '跨桶召回的 active 台账记在目标桶 B；本桶 A 台账零变更', gained.length > 0 && aUnchanged, [
     `B 桶 Δactive≥1 的篇：${gained.map(([id, e]) => `D${id}(active=${e.active})`).join(' ') || '（无）'}`,
     `A 桶台账键：${aUnchanged ? `冻结（${ledgerA0 === null ? 'null' : '原值'}）` : '⚠️ 被写入'}`,
@@ -185,18 +184,18 @@ try {
   const memoMerge = h.registered.tools.find((t) => t.name === 'memo_merge')
   if (!memoUpdate || !memoMerge) { console.error('❌ 工具未注册：memo_update / memo_merge'); process.exit(2) }
 
-  const countB = () => wsB.store.files('routeB').length
-  const countA = () => wsA.store.files('routeA').length
-  const b0 = countB(), a0 = countA()
+  const countB = () => wsB.readSync(() => wsB.store.files('routeB').length)
+  const countA = () => wsA.readSync(() => wsA.store.files('routeA').length)
+  const b0 = await countB(), a0 = await countA()
 
   /* FR-7 跨桶写入：A 会话 folder=routeB → 落 B 桶，A 桶零变更 */
   const w7 = await writeWithRetry(WS_A, {
     content: '# 跨桶写入验证：路由后落对桶\n\n从 routeA 会话用 folder=routeB 写入：验证 write 族真路由（手术现场 bug 回归）。布料桶的冷启动条目。\n\nTag: 布料模拟, 参数调优, 角色动画',
     folder: hashB, newTagReason: '跨桶路由回归测试写入',
   })
-  const w7ok = /已写入 D\d+/.test(w7) && countB() === b0 + 1 && countA() === a0
+  const w7ok = /已写入 D\d+/.test(w7) && await countB() === b0 + 1 && await countA() === a0
   check('FR-7', 'memo_write{folder=哈希路由 routeB}（A 会话；按名会撞 FR-5 同名歧义）→ 落 B 桶（+1），A 桶零变更', w7ok, [
-    `写入输出（尾 4 行）：${w7.split('\n').slice(-4).join(' ⏎ ')}`, `B=${countB()}（${b0}→+1 应 ${b0 + 1}） A=${countA()}（应恒 ${a0}）`,
+    `写入输出（尾 4 行）：${w7.split('\n').slice(-4).join(' ⏎ ')}`, `B=${await countB()}（${b0}→+1 应 ${b0 + 1}） A=${await countA()}（应恒 ${a0}）`,
   ])
 
   /* FR-8 跨桶改写：A 会话 folder=routeB 定位 FR-7 条目原地更新 */
@@ -208,18 +207,16 @@ try {
   check('FR-8', 'memo_update{folder=哈希路由 routeB}（A 会话）→ 命中 B 桶条目原地改写', u8ok, [u8.split('\n')[0]])
 
   /* FR-9 跨桶合并：A 会话 folder=routeB 合并 B 桶两篇（生产事故原样路径） */
-  const fb = wsB.store.files('routeB')
+  const fb = await wsB.readSync(() => wsB.store.files('routeB'))
   const cloth = fb.find((f) => f.path.includes('褶皱参数调优'))
   const skin = fb.find((f) => f.path.includes('蒙皮权重'))
   const m9 = String(await memoMerge.execute({
     folder: hashB, sources: [cloth.id, skin.id], keep: cloth.id,
     content: '# 布料模拟两篇归一：褶皱参数与蒙皮权重\n\n合并自褶皱参数调优（迭代 12/自碰撞 0.8cm/碰撞放大 1.2）与蒙皮权重修复（过渡带 2→8 帧消抖）——跨桶 merge 路由回归篇。\n\nTag: 布料模拟, 参数调优, 角色动画',
   }, execStub(WS_A)))
-  await wsB.withDb(async () => {})
-  await wsB.withDb(async () => {}) /* SIGBUS 闸适配：merge 的 native 异步收干后再读 B 桶计数 */
-  const m9ok = !m9.includes('不在桶') && /合并|归一|✅/.test(m9) && countB() === b0 /* +1(FR-7) 后 2→1 合并回 b0 */
+  const m9ok = !m9.includes('不在桶') && /合并|归一|✅/.test(m9) && await countB() === b0 /* +1(FR-7) 后 2→1 合并回 b0 */
   check('FR-9', 'memo_merge{folder=哈希路由, sources=B 桶 D-id}（A 会话）→ 解析成功并归一（不报「不在桶」）', m9ok, [
-    m9.split('\n')[0], `B=${countB()}（FR-7 后 ${b0 + 1}，合并 2→1 应回 ${b0}）`,
+    m9.split('\n')[0], `B=${await countB()}（FR-7 后 ${b0 + 1}，合并 2→1 应回 ${b0}）`,
   ])
 
   /* 附加取证：resolver 纯函数面（可用桶清单确实含两个真实桶 + 哈希匹配可独立命中） */

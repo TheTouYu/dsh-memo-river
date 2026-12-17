@@ -7,7 +7,7 @@
  *
  * 四条判据（DSH_HOME 隔离双桶，伪造 pending 草稿，走真实 memo_discard 入口）：
  *   T-1 all=true 无 bucket → 只作用本桶；他桶原封不动
- *   T-2 ids 指向他桶文件名 → 未命中报错 + 跨桶提示；不误伤
+ *   T-2 显式本桶不得跨桶。另测唯一命中和歧义保护。
  *   T-3 bucket=不存在 → 明确报错并列出有待处理草稿的桶
  *   T-4 all=true + 显式 bucket=他桶 → 跨桶生效且输出带 ⚠️ 跨桶警告行
  *
@@ -93,12 +93,19 @@ const exec = (args) => discard.execute(args, { agent: { session: { id: 'draft-sc
 
 {
   /* T-1 顺序前置：ids 跨桶未命中（此时 A/B 都有货） */
-  const r2 = String(await exec({ ids: ['候选乙一'] }))
-  const t2 = r2.includes('❌') && r2.includes('跨桶操作须显式传 bucket') && pendingCount(rootB) === 2
-  check('T-2', 'ids 指向他桶文件名 → 未命中报错+跨桶提示，不误伤', t2, [
+  const r2 = String(await exec({ ids: ['候选乙一'], bucket: BUCKET_A }))
+  const t2 = r2.includes('❌') && r2.includes('指定桶') && pendingCount(rootB) === 2
+  check('T-2', '显式锁定本桶，ids 指向他桶 → 报错且不误伤', t2, [
     `错误行：${(r2.match(/❌[^\n]*/) ?? ['(无)'])[0].slice(0, 90)}`,
     `桶乙 pending：${pendingCount(rootB)}（应 2）`,
   ])
+
+  const ambiguous = String(await exec({ ids: ['候选乙'] }))
+  check('T-5', '跨桶子串有歧义不得执行', ambiguous.includes('❌') && pendingCount(rootB) === 2, [])
+  const cross = String(await exec({ ids: ['候选乙一'] }))
+  check('T-6', '唯一命中自动解析并显示跨桶警告', cross.includes('⚠️ 跨桶操作') &&
+    pendingCount(rootA) === 2 && pendingCount(rootB) === 1, [])
+  writeFileSync(join(rootB, 'pending', '2026-09-16T10-05-候选乙三.md'), draft('乙三', BUCKET_B))
 
   /* T-3 不存在的桶 → 报错+列出有待处理草稿的桶 */
   const r4 = String(await exec({ all: true, bucket: '不存在的桶' }))

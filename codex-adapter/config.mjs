@@ -68,7 +68,23 @@ export function dshDefaults() {
   const patch = yamlFile(join(profile, 'cordis.patch.yml'));
   const selected = nodes(patch).find((n) => n.id === 'agent-preset-registry')?.config?.selectedDefault || 'memo-river';
   const bundle = yamlFile(join(packageRoot, 'bundle', 'cordis.patch.yml'));
-  const presets = nodes([...bundle, ...patch]).filter((n) => n.name === '@deepseek-ai/dsh-agent-preset' && n.config?.id === selected);
+  const matching = tree => nodes(tree).filter(n => n.name === '@deepseek-ai/dsh-agent-preset' && n.config?.id === selected);
+  // An OPS preset can be provided by another bundle enabled in this profile.
+  // Evaluate only the chosen plugin block, never expressions from sibling presets.
+  const presets = matching(bundle);
+  if (!presets.length) {
+    const profileManifest = readJson(join(profile, 'package.json'), {});
+    for (const name of profileManifest.dsh?.profile?.bundles || []) {
+      if (typeof name !== 'string' || name === '@dsh-external/dsh-memo-river') continue;
+      const spec = profileManifest.dependencies?.[name];
+      const dir = spec?.startsWith('link:') ? resolve(profile, spec.slice(5)) : join(profile, 'node_modules', name);
+      const source = readJson(join(dir, 'package.json'), {})?.dsh?.bundle?.patch;
+      for (const file of [source].flat()) {
+        if (typeof file === 'string') presets.push(...matching(yamlFile(resolve(dir, file))));
+      }
+    }
+  }
+  presets.push(...matching(patch));
   const plugin = presets.flatMap(nodes).filter((n) => n.id === 'memo-river-plugin');
   if (plugin.length === 0) throw new Error(`DSH selected preset ${selected} has no memo-river-plugin; set MEMO_CODEX_CONFIG explicitly`);
   let config = plugin.reduce((out, n) => merge(out, evaluate(n.config)), {});

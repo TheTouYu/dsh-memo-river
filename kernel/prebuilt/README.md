@@ -5,7 +5,7 @@
 
 | 目录 | 平台 | 来源 |
 |---|---|---|
-| `win32-x64/memo-kernel.win32-x64-unknown.node` | Windows x64 | 2026-11-25 本机 `cargo build --release`（rustc 1.100 MSVC），源 = 提交 `105fca0` 的 `kernel/` |
+| `win32-x64/memo-kernel.win32-x64-unknown.node` | Windows x64 | 2026-12-18 本机 `cargo build --release --offline`（MSVC），含 [上游移植说明](../UPSTREAM.md) 中的 V6.1 改动 |
 
 ## 注意
 

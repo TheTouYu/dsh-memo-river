@@ -26,7 +26,7 @@ mkdirSync(WS, { recursive: true })
 process.env.DSH_HOME = DSH_HOME // 必须在 import lib 之前
 
 const LIB = join(ROOT, '..', 'lib')
-const EMBED = process.env.H7_EMBED_URL ?? 'http://127.0.0.1:8099/v1/embeddings'
+const EMBED = (process.env.H7_EMBED_URL ?? 'http://127.0.0.1:8099').replace(/\/v1\/embeddings\/?$/, '')
 const EMBED_KEY = process.env.H7_EMBED_KEY ?? 'local'
 const EMBED_MODEL = process.env.H7_EMBED_MODEL ?? 'bge-m3'
 const DIM = 1024

@@ -28,6 +28,8 @@ export interface EmbedConfig {
 }
 
 export interface InjectConfig {
+  /** BM25 候选、当前状态与多证据选取，仅作用于 RiverMemo。 */
+  hybridEvidence: boolean
   /** 门控开关（DESIGN.md §6.3；《《》》 语义）。 */
   gate: boolean
   /** 条数上限。 */
@@ -320,6 +322,7 @@ export const Config: z<Config> = z.object({
   inject: z
     .object({
       gate: z.boolean().default(true),
+      hybridEvidence: z.boolean().default(true),
       k: z.number().min(1).default(3),
       tokenBudget: z.number().min(1).default(600),
       mode: z.union(MODES.map((m) => z.const(m)) as [z<ReadoutMode>, ...z<ReadoutMode>[]]).default('topology_v3'),

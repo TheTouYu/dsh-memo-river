@@ -35,6 +35,7 @@
  * 本模块因此只做**读数**，不产任何动作。
  */
 
+import { cosine } from './embed.js'
 import type { UsageEntry } from './health.js'
 import type { Observation } from './observation.js'
 
@@ -92,22 +93,46 @@ export function vitalForTool(observations: readonly Observation[], tool: string,
  * **注意判据用「条件是否可达」而不是「产出是否为 0」**——后者会把「语料确实很干净」
  * 误判成「引擎坏了」。
  */
+/** Bound work, not corpus size. An unmeasured maximum is not zero. */
+export function measurePairCos(chunks: Array<{file_id: number; vector: Float32Array | null}>) {
+  // Match consolidationCandidates' first vector per file.
+  const files = new Map<number, Float32Array | null>()
+  for (const c of chunks) if (!files.has(c.file_id)) files.set(c.file_id, c.vector)
+  const vectors = [...files.values()].filter((v): v is Float32Array =>
+    !!v && v.length > 0 && v.every(Number.isFinite) && v.some(x => x !== 0))
+  const pairs = vectors.length * (vectors.length - 1) / 2
+  const dim = vectors[0]?.length ?? 0
+  if (!pairs || vectors.some(v => v.length !== dim)) return { maxPairCos: null, reason: '无同维有效向量对' }
+  if (pairs * dim > 128 * 1024 * 1024) return { maxPairCos: null, reason: '精确计算超过自检预算' }
+  let maxPairCos = -Infinity
+  for (let i = 1; i < vectors.length; i++) {
+    for (let j = 0; j < i; j++) maxPairCos = Math.max(maxPairCos, cosine(vectors[i]!, vectors[j]!))
+  }
+  return { maxPairCos, reason: String(pairs) + ' 对' }
+}
+
 export function vitalForConsolidation(input: {
   totalFiles: number
   /** 最久未动天数（0 = 全部今天动过）。 */
   maxIdleDays: number
-  /** 全库两两最大余弦（0 = 无可比对，单篇库）。 */
-  maxPairCos: number
+  /** 可比较向量对的最大余弦，未测量用 null。 */
+  maxPairCos: number | null
+  reason?: string
   minAgeDays: number
   overlapCosine: number
   candidates: number
 }): Vital {
   const ageReachable = input.maxIdleDays >= input.minAgeDays
+  if (input.maxPairCos === null) return {
+    name: '压缩式遗忘引擎', state: input.totalFiles < MIN_SAMPLE ? 'idle' : 'unknown',
+    reading: '最大余弦未测，无法判断冗余阈值',
+    basis: 'maxPairCos=n/a（' + (input.reason ?? '未计算') + '）',
+  }
   const cosReachable = input.maxPairCos >= input.overlapCosine
   const basis =
     `idle≥${input.minAgeDays}d：${input.totalFiles} 篇里最久 ${input.maxIdleDays.toFixed(1)} 天` +
-    `（${ageReachable ? '可达' : '**恒假**'}）｜` +
-    `maxPairCos=${input.maxPairCos.toFixed(4)} vs 阈值 ${input.overlapCosine}（${cosReachable ? '可达' : '**恒假**'}）`
+    `（${ageReachable ? '可达' : '当前未达'}）｜` +
+    `maxPairCos=${input.maxPairCos.toFixed(4)} vs 阈值 ${input.overlapCosine}（${cosReachable ? '可达' : '当前未达'}）`
   if (input.totalFiles < MIN_SAMPLE) {
     return {
       name: '压缩式遗忘引擎',
@@ -123,12 +148,9 @@ export function vitalForConsolidation(input: {
     return {
       name: '压缩式遗忘引擎',
       state: 'inert',
-      reading: `**空转**：${dead.join('、')}在当前规模下永远不成立 ⇒ 候选恒为 ${input.candidates}`,
+      reading: `**空转**：${dead.join('、')}当前不成立 ⇒ 候选恒为 ${input.candidates}`,
       basis,
-      action:
-        '阈值是 27 篇时定的，语料到 250 篇后两两最大余弦必然下沉。**改默认值前先想清楚**：' +
-        'patrol 报的近重复簇里大量是同轴递进链（同一事故的勘察/判定/落地三篇），合并会摧毁时间线。' +
-        '正确做法是把「不可达」变成读数（本行），而不是降阈值让引擎「有产出」。',
+      action: '不要据此直接降低阈值。先核对近重复簇中是否包含同一事件的不同阶段。',
     }
   }
   return {

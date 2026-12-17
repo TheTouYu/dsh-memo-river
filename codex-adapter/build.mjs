@@ -24,7 +24,7 @@ export function build(destination = join(packageRoot, '.dist', 'codex-marketplac
   atomicJson(join(output, '.codex-plugin', 'plugin.json'), plugin);
   copy(join(adapterRoot, 'skills'), join(output, 'skills'));
   mkdirSync(join(output, 'kernel'), { recursive: true });
-  for (const name of ['index.js', 'package.json', `memo-kernel.${process.platform}-${process.arch}-${process.platform === 'linux' ? 'gnu' : 'unknown'}.node`]) {
+  for (const name of ['index.js', 'package.json', 'UPSTREAM.md', 'UPSTREAM-LICENSE.txt', 'APACHE-2.0.txt', `memo-kernel.${process.platform}-${process.arch}-${process.platform === 'linux' ? 'gnu' : 'unknown'}.node`]) {
     cpSync(join(packageRoot, 'kernel', name), join(output, 'kernel', name));
   }
   atomicJson(join(output, 'package.json'), { name: 'codex-memo-river-runtime', version: '0.1.0', private: true, type: 'module' });

@@ -10,6 +10,7 @@ import { cosine, type EmbedClient } from './embed.js'
 import { readUsageLedger } from './health.js'
 import { estimateTokens, firstSentence } from './runtime.js'
 import type { MemoEngine } from './native.js'
+import { evidenceBonus, passage, textEvidence, wantsCurrent, type Evidence } from './evidence.js'
 import { excerpt } from './render.js'
 import type { KnowledgeStore } from './store.js'
 import { applyUsageTieBreaker, type TieBreakerParams } from './tiebreaker.js'
@@ -116,6 +117,9 @@ export interface RecallCandidate {
   /** §2.2 规则 4：KNN 低于门限 → 不发放结构奖励。 */
   rewardSuppressed: boolean
   body: string
+  preview?: string
+  evidence?: Evidence
+  freshness?: number
   /** 桶继承（federate）：该条目来自哪个父桶；本桶条目缺省（渲染不标注）。 */
   srcBucket?: string
   /**
@@ -187,6 +191,10 @@ function stampOfRow(r: { writtenAt: number | null; title: string }): number {
 }
 
 export interface RecallOptions {
+  knnOnly?: boolean
+  hybridEvidence?: boolean
+  passive?: boolean
+  timeRange?: { from: string; to: string } | null
   mode: ReadoutMode
   k: number
   tokenBudget: number
@@ -279,6 +287,7 @@ export function selectCandidates(
     adaptiveKRatio: number
     adaptiveKMax: number
     tokenBudget: number
+    priority?: number[]
     selectionWeights?: SelectionWeights
     ledger: Map<number, { passive: number; lastPassiveAt: number | null }> | null
     /** 时钟（测试可注入；缺省 Date.now()）。 */
@@ -344,14 +353,20 @@ export function selectCandidates(
   const selected: RecallCandidate[] = []
   const dropped: Array<{ id: number; title: string; reason: string }> = []
   const claimed = new Set<string>()
+  const covered = new Set<string>()
   let used = 0
   const remaining = staticOrder.slice()
   while (selected.length < kEff && remaining.length > 0) {
     let best = 0
     let bestVal = -Infinity
+    let beforeTag = -Infinity
+    let beforeTagIndex = 0
+    const priority = opts.priority?.[selected.length]
     for (let j = 0; j < remaining.length; j++) {
       const s = remaining[j]!
-      let val = s.eff
+      if (s.row.id === priority && !weightsOn) { best = j; break }
+      let val = s.eff + (s.row.id === priority ? 0.20 : 0) + evidenceBonus(s.row.evidence, covered) - evidenceBonus(s.row.evidence)
+      if (val > beforeTag) { beforeTag = val; beforeTagIndex = j }
       if (weightsOn && w!.tagCap > 0 && claimed.size > 0 && s.row.matchedTags.length > 0) {
         let hit = 0
         for (const t of s.row.matchedTags) if (claimed.has(t)) hit++
@@ -362,7 +377,7 @@ export function selectCandidates(
         best = j
       }
     }
-    if (best !== 0) diag.tagDemotions += 1 // 静态序队首被同 Tag 去重翻下席
+    if (weightsOn && best !== beforeTagIndex) diag.tagDemotions += 1
     const row = remaining.splice(best, 1)[0]!.row
     // 记账口径必须等于渲染口径：`render.ts` 只输出 `excerpt(body)`（≤ EXCERPT_CHARS），
     // 而这里曾按 `row.body` 全文记账 —— 实测本桶 96% 的日记正文超 800 字，
@@ -374,10 +389,11 @@ export function selectCandidates(
       const trimmed = firstSentence(row.body)
       const trimCost = estimateTokens(excerpt(trimmed)) + estimateTokens(row.title) + 24
       if (used + trimCost <= opts.tokenBudget) {
-        selected.push({ ...row, body: trimmed })
+        selected.push({ ...row, body: trimmed, preview: undefined })
         used += trimCost
         dropped.push({ id: row.id, title: row.title, reason: 'truncated-to-first-sentence' })
         for (const t of row.matchedTags) claimed.add(t)
+        for (const t of row.evidence?.terms.keys() ?? []) covered.add(t)
         continue
       }
       dropped.push({ id: row.id, title: row.title, reason: 'token-budget' })
@@ -386,6 +402,7 @@ export function selectCandidates(
     selected.push(row)
     used += cost
     for (const t of row.matchedTags) claimed.add(t)
+    for (const t of row.evidence?.terms.keys() ?? []) covered.add(t)
   }
   for (const s of remaining) dropped.push({ id: s.row.id, title: s.row.title, reason: 'k-limit' })
   return { selected, dropped, kBase, kEff, used, pool, weights: diag }
@@ -468,8 +485,15 @@ export async function recall(
    * ② embed 间歇超时窗口下 fallbackReason 语义正确——验收 #11 曾在空库上报
    * embed-timeout 而非 empty-corpus。快照窗口变宽（embed 往返期间的新写入本拍
    * 不可见，下一拍可见）——recall 本就跑在快照语义上，可接受。 */
-  const chunks = store.chunks().filter((c) => c.vector !== null)
-  if (chunks.length === 0) return empty('empty-corpus')
+  const owners = store.chunkOwners()
+  const chunks = store.chunks().filter(c => {
+    if (!c.vector || c.vector.length !== dimension || !c.vector.every(Number.isFinite) || !c.vector.some(x => x !== 0)) return false
+    if (!options.timeRange) return true
+    const day = titleOf(owners.get(c.id)?.path ?? '').slice(0, 10)
+    return day >= options.timeRange.from && day <= options.timeRange.to
+  })
+  const byId = new Map(chunks.map(c => [c.id, c]))
+  if (chunks.length === 0) return empty(options.timeRange ? 'no-candidates-in-time-range' : 'empty-corpus')
   let vectors: Float32Array[]
   const embedCallOpts = (options.embedTimeoutMs ?? 0) > 0 ? { timeoutMs: options.embedTimeoutMs } : undefined
   try {
@@ -479,7 +503,7 @@ export async function recall(
      * 抛出走下方统一降级，与合批口径一致。 */
     const [queryVecs, anchorVecs] = await Promise.all([
       embed.embed([queryText], embedCallOpts),
-      embed.embed(anchorTexts, embedCallOpts),
+      embed.embed([...anchorTexts, ...(options.ghostTags ?? [])], embedCallOpts),
     ])
     vectors = [...queryVecs, ...anchorVecs]
   } catch (e) {
@@ -491,15 +515,16 @@ export async function recall(
   }
   const queryVector = vectors[0]
   if (!queryVector) return empty('embed-empty')
+  if (queryVector.length !== dimension || !queryVector.every(Number.isFinite) || !queryVector.some(x => x !== 0)) {
+    return empty('embed-invalid-vector')
+  }
 
   /* KNN 基线（决定门控与低基数门限） */
-  const owners = store.chunkOwners()
   const knn = chunks
     .map((c) => ({ id: c.id, score: cosine(queryVector, c.vector!.subarray(0, dimension)) }))
     .sort((a, b) => b.score - a.score)
   const knnById = new Map(knn.map((c) => [c.id, c.score]))
   const retrievalMaxKnn = knn[0]?.score ?? 0
-
   /* ①b 门控判定（与检索窗口解耦）
    *
    * 为什么必须解耦：检索向量是窗口拼接，拼接越长越靠近语料质心，任何查询的 maxKnn 都被抬高。
@@ -568,6 +593,15 @@ export async function recall(
     })
   }
 
+  const hybrid = !options.knnOnly && chunks.length >= ADAPTIVE_K_POOL_FLOOR && options.hybridEvidence && (options.mode === 'topology_v3' || options.mode === 'rivermemo')
+  // A compaction can leave the previous user anchor outside the new retrieval window.
+  const userAnchor = options.gateText?.trim()
+  const focus = userAnchor && trimmedQuery.includes(userAnchor) ? userAnchor : trimmedQuery
+  const evidence = hybrid ? textEvidence(focus, chunks) : new Map<number, Evidence>()
+  const current = hybrid && !options.timeRange && wantsCurrent(focus)
+  const newest = current ? knn.reduce((t,c) => c.score >= retrievalMaxKnn - 0.1 && evidence.has(c.id)
+    ? Math.max(t, owners.get(c.id)?.writtenAt ?? 0) : t, 0) : 0
+
   /* ③ 原生观测（runMemoPipeline）+ ④ 读出（topology_v3 / rivermemo / dtsc）
    *
    * 整段**必须**待在 `engine.runExclusive` 临界区里：Rust 侧 memo runtime 只认一个活动代际，
@@ -578,24 +612,36 @@ export async function recall(
   let meta: Record<string, unknown> = {}
   let readout: Record<string, unknown> = {}
   let pipelineElapsedMs = 0
+  let enhancedVectorCos: number | null = null
   try {
-    const observed = await engine.runExclusive(async () => {
+    const observed = options.knnOnly ? { meta: {}, readout: {}, elapsedMs: 0, missingHandle: false } : await engine.runExclusive(async () => {
       // 临界区内只走 *Locked 变体（锁序纪律：Q2 内不得再拿 Q1，见 native.ts 死锁注释）。
       if (!engine.isLoaded) await engine.loadLocked()
       await engine.ensureArtifactLocked()
+      const ghostVectors = new Float32Array((options.ghostTags?.length ?? 0) * dimension)
+      for (let i = 0; i < (options.ghostTags?.length ?? 0); i++) {
+        const vector = vectors[1 + anchorTexts.length + i]
+        if (vector?.length !== dimension) throw new Error('ghost-vector-dimension-mismatch')
+        ghostVectors.set(vector, i * dimension)
+      }
       const pipe = await engine.runPipeline(
         options.queryId,
         queryText,
         queryVector,
         options.coreTags ?? [],
         options.ghostTags ?? [],
+        ghostVectors,
       )
+      if (pipe.enhancedVector?.length === dimension) enhancedVectorCos = cosine(queryVector, pipe.enhancedVector)
       const handle = pipe.metadata.observationHandle
       if (typeof handle !== 'string' || !handle) {
         return { meta: pipe.metadata, readout: {}, elapsedMs: pipe.elapsedMs, missingHandle: true }
       }
 
-      const cands = knn.map((c) => ({ id: c.id, score: c.score }))
+      const cands = knn.map(c => ({
+        id: c.id, score: c.score, bm25Score: evidence.get(c.id)?.bm25 ?? 0,
+        timeScore: current && evidence.has(c.id) ? owners.get(c.id)?.writtenAt ?? 0 : 0,
+      }))
       let out: Record<string, unknown> = {}
       if (options.mode === 'dtsc' || options.mode === 'topology_v3' || options.mode === 'rivermemo') {
         out =
@@ -624,10 +670,16 @@ export async function recall(
       .map((r) => {
         const id = num(r.chunkId ?? r.id, -1)
         const owner = owners.get(id)
-        const chunk = chunks.find((c) => c.id === id)
+        const chunk = byId.get(id)
         const knnScore = knnById.get(id) ?? 0
         const rawScore = num(r.score, knnScore)
         const rewardSuppressed = knnScore < options.minKnnForReward
+        const match = evidence.get(id)
+        const body = chunk?.content ?? ''
+        // Use relative document time only on current-state questions, among close matches.
+        const stamp = owner?.writtenAt ?? 0
+        const freshness = newest && stamp && match && knnScore >= retrievalMaxKnn - 0.1
+          ? 0.1 * Math.exp(-Math.max(0, newest - stamp) / 86_400_000) : 0
         const matched = Array.isArray(r.matchedTags) ? (r.matchedTags as unknown[]).map((t) => String(t)) : []
         return {
           id,
@@ -637,7 +689,7 @@ export async function recall(
           diaryName: owner?.diaryName ?? '',
           knnScore,
           // §2.2 规则 4：低基数候选不发放结构奖励（把分数还原为 KNN，消除封顶偏置）
-          score: rewardSuppressed ? knnScore : rawScore,
+          score: (rewardSuppressed ? knnScore : rawScore) + evidenceBonus(match) + freshness,
           rawScore,
           role: str(r.role, 'unranked'),
           anchorBonus: num(r.anchorBonus),
@@ -646,10 +698,12 @@ export async function recall(
           riverRegime: typeof r.riverRegime === 'string' ? r.riverRegime : null,
           matchedTags: matched,
           rewardSuppressed,
-          body: chunk?.content ?? '',
+          body: options.passive && match ? passage(body, match, 800) : body,
+          preview: !options.passive && match ? passage(body, match, 120) : undefined,
+          evidence: match, freshness,
         }
       })
-      .filter((r) => r.id >= 0)
+      .filter((r) => byId.has(r.id))
       .sort((a, b) => b.score - a.score)
 
     if (rows.length === 0) return empty('no-candidates', { candidateCount: knn.length })
@@ -683,6 +737,27 @@ export async function recall(
        只在近似并列处翻序——细节与风险声明见 DESIGN「边界与不承诺」。 */
     const usageLedger = readUsageLedger(store)
     const ranked = applyUsageTieBreaker(rows, usageLedger, options.tieBreaker, started)
+    // Preserve semantic precision at rank one. Reserve a complementary
+    // lexical seat only for a rare phrase, never an arbitrary newest diary.
+    const priority: number[] = []
+    if (hybrid && evidence.size) {
+      const valid = ranked.filter(r => r.supersededBy === undefined)
+      const semantic = valid.reduce<RecallCandidate | undefined>((best, r) =>
+        !best || r.score - evidenceBonus(r.evidence) - (r.freshness ?? 0) >
+          best.score - evidenceBonus(best.evidence) - (best.freshness ?? 0) ? r : best, undefined)
+      const lexical = valid.filter(r => r.evidence?.rarePhrase && r.evidence.terms.size > 1).sort((a,b) => b.evidence!.bm25 - a.evidence!.bm25)
+      const version = current && /版本|部署|发布|version|release/i.test(focus)
+        ? valid.filter(r => r.freshness && /(?:^|[^a-z0-9])v?\d+\.\d+/i.test(r.body.split('\n', 1)[0] || r.title))
+          .sort((a,b) => (b.writtenAt ?? 0) - (a.writtenAt ?? 0))[0] : undefined
+      const first = version ?? semantic
+      if (first && (first.knnScore >= options.minKnnForReward || version)) priority.push(first.id)
+      if (!version && lexical[0] && lexical[0].id !== priority[0] && options.k > 1) priority.push(lexical[0].id)
+    }
+    // Keep adaptive K for broad queries. On focused requests, extra slots must
+    // contain independent textual evidence or a strong semantic match.
+    const eligible = options.passive && hybrid && evidence.size && (options.adaptiveKRatio ?? 0) > 0 && (options.adaptiveKMax ?? 0) > options.k
+      ? ranked.filter((r,i) => priority.includes(r.id) || i < options.k || r.knnScore >= options.minKnnForReward || r.evidence?.rarePhrase)
+      : ranked
 
     /* ⑤ 条数上限（票 03 自适应 K）+ 动态 K 倍率 + 预算截断（::Truncate：保 role 与首句）
      *
@@ -692,7 +767,8 @@ export async function recall(
      * **预算绝不让步**：这里只抬「条数上限」，总预算仍由下方逐条 cost 校验兜底
      * （超预算先截首句、再丢 token-budget）——k 再大也装不超 tokenBudget。
      * dynamicK 倍率语义不变：先定基数 kBase，再乘倍率取整（≥1）。 */
-    const selection = selectCandidates(ranked, {
+    const selection = selectCandidates(eligible, {
+      priority,
       k: options.k,
       dynamicK: options.dynamicK,
       adaptiveKRatio: options.adaptiveKRatio ?? 0,
@@ -703,6 +779,10 @@ export async function recall(
       now: started,
     })
     const { selected, dropped, kEff, kBase } = selection
+    if (eligible !== ranked) {
+      const keep = new Set(eligible.map(r => r.id))
+      for (const r of ranked) if (!keep.has(r.id)) dropped.push({ id:r.id, title:r.title, reason:'weak-evidence' })
+    }
     const poolSize = selection.pool
     let used = selection.used
 
@@ -713,7 +793,7 @@ export async function recall(
        3 分钟前刚写的 D19 落选）。时间戳缺失（老数据）退回标题日期。 */
     if ((options.recencyFloorDays ?? 0) > 0 && selected.length >= 2) {
       const stampOf = (r: RecallCandidate): number => r.writtenAt ?? diaryDateMs(r.title)
-      const dated = rows.filter((r) => stampOf(r) > 0)
+      const dated = ranked.filter(r => stampOf(r) > 0 && r.supersededBy === undefined)
       if (dated.length > 0) {
         const freshest = dated.reduce((a, b) => (stampOf(a) >= stampOf(b) ? a : b))
         const ageMs = Date.now() - stampOf(freshest)
@@ -722,21 +802,22 @@ export async function recall(
           /* 挤「分数最低席」：票 04 权重重排后 selected 未必按分数序，末位≠最低分——
              从尾部向前找严格更低分（旧行为=分数序时退化为末位，逐位等价）。 */
           let evictIdx = selected.length - 1
-          for (let i = selected.length - 2; i >= 0; i--) {
+          for (let i = selected.length - 2; i >= 1; i--) {
             if (selected[i]!.score < selected[evictIdx]!.score) evictIdx = i
           }
-          const evicted = selected.splice(evictIdx, 1)[0]!
-          used -= estimateTokens(excerpt(evicted.body)) + estimateTokens(evicted.title) + 24
-          dropped.push({ id: evicted.id, title: evicted.title, reason: 'recency-floor-evicted' })
-          const fullCost = estimateTokens(excerpt(freshest.body)) + estimateTokens(freshest.title) + 24
-          if (used + fullCost <= options.tokenBudget) {
-            selected.push({ ...freshest, floorPulled: true })
-            used += fullCost
-          } else {
-            const trimmed = firstSentence(freshest.body)
-            selected.push({ ...freshest, body: trimmed, floorPulled: true })
-            used += estimateTokens(excerpt(trimmed)) + estimateTokens(freshest.title) + 24
-            dropped.push({ id: freshest.id, title: freshest.title, reason: 'truncated-to-first-sentence' })
+          const evicted = selected[evictIdx]!
+          const cost = (r: RecallCandidate) => estimateTokens(excerpt(r.body)) + estimateTokens(r.title) + 24
+          const retained = used - cost(evicted)
+          const trim = retained + cost(freshest) > options.tokenBudget
+          const replacement = trim ? { ...freshest, body: firstSentence(freshest.body), preview: undefined } : freshest
+          if (retained + cost(replacement) <= options.tokenBudget) {
+            selected.splice(evictIdx, 1)
+            selected.push({ ...replacement, floorPulled: true })
+            used = retained + cost(replacement)
+            const index = dropped.findIndex(d => d.id === freshest.id)
+            if (index >= 0) dropped.splice(index, 1)
+            dropped.push({ id: evicted.id, title: evicted.title, reason: 'recency-floor-evicted' })
+            if (trim) dropped.push({ id: freshest.id, title: freshest.title, reason: 'truncated-to-first-sentence' })
           }
         }
       }
@@ -802,7 +883,20 @@ export async function recall(
         queryMorphology: readout.queryMorphology ?? null,
         fieldTrusted: (meta.diagnostics as Record<string, unknown> | undefined)?.fieldTrusted ?? null,
         fieldEntropy: (meta.diagnostics as Record<string, unknown> | undefined)?.fieldEntropy ?? null,
-        enhancedVectorCos: 0,
+        enhancedVectorCos,
+        algorithm: readout.algorithmVersion ?? null,
+        pipeline: meta.algorithmVersion ?? null,
+        tagRouting: (meta.diagnostics as Record<string, unknown> | undefined)?.tagRouting ?? null,
+        chunkRouting: (readout.parameters as Record<string, unknown> | undefined)?.chunkRouting ?? null,
+        omegaComponents: rawOmega ?? null,
+        calibration: (readout.parameters as Record<string, unknown> | undefined)?.queryCalibration ?? null,
+        effectiveConfig: (readout.parameters as Record<string, unknown> | undefined)?.parsedConfig ?? null,
+        priority, hybrid: Boolean(hybrid), current: Boolean(current), lexicalCandidates: evidence.size,
+        selection: selected.map(r => ({ id:r.id, raw:r.rawScore, bm25:r.evidence?.bm25 ?? 0,
+          lexicalBonus:evidenceBonus(r.evidence), freshness:r.freshness, suppressed:r.rewardSuppressed })),
+        validChunks: chunks.length,
+        rewardSuppressed: rows.filter(r => r.rewardSuppressed).length,
+        geometry: engine.artifactState?.assets?.geometry ?? null,
         artifactSig: engine.artifactState?.artifactSig ?? null,
       },
       elapsedMs: Date.now() - started,

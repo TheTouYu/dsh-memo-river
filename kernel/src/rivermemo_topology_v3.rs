@@ -1,3 +1,4 @@
+// Adapted from lioensky/VCPToolBox 08d0477 (CC BY-NC-SA 4.0). See ../UPSTREAM.md.
 //! rivermemo_topology_v3 —— 票 07 v1 切片：NativeArtifact + MemoRuntime。
 //!
 //! 打分心脏（Ω regime / 角色 / 锚奖励 / 压制语义）按票 09 进场；
@@ -123,7 +124,18 @@ impl NativeArtifact {
 }
 
 /// 统一管线留在原生侧、供候选阶段两个读出头复用的请求级观测（票 08 切片）。
+#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct QueryCalibration {
+    pub(crate) exact_focus_id: Option<i64>,
+    pub(crate) differentia_vector: Vec<f32>,
+    pub(crate) superseded_ids: Vec<i64>,
+    pub(crate) differentia_confidence: f64,
+    pub(crate) explained_ratio: Option<f64>,
+}
+
 pub(crate) struct MemoQueryObservation {
+    pub(crate) calibration: QueryCalibration,
     pub(crate) artifact_sig: String,
     pub(crate) artifact_generation: u64,
     pub(crate) observation: Arc<SenseOutput>,
@@ -197,6 +209,7 @@ impl MemoRuntime {
         &self,
         artifact_sig: &str,
         observation: SenseOutput,
+        calibration: QueryCalibration,
         original_query_vector: Vec<f32>,
         enhanced_query_vector: Vec<f32>,
         local_vector: Vec<f32>,
@@ -221,6 +234,7 @@ impl MemoRuntime {
         let value = Arc::new(MemoQueryObservation {
             artifact_sig: artifact_sig.to_string(),
             artifact_generation,
+            calibration,
             observation: Arc::new(observation),
             original_query_vector: Arc::new(original_query_vector),
             enhanced_query_vector: Arc::new(enhanced_query_vector),

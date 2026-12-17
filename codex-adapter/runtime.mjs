@@ -54,8 +54,7 @@ export class CodexRuntime {
     return run;
   }
 
-  workspace(cwd, { create = false } = {}) {
-    const route = resolveProject(cwd, this.options);
+  workspace(cwd, { create = false, route = resolveProject(cwd, this.options) } = {}) {
     if (!create && !route.entry && !existsSync(workspacePaths(route.cwd).dbPath)) throw new Error('当前项目暂无记忆桶，首次成功 memo_write 后可用。');
     const ws = route.entry ? acquireBucketRuntime(route.entry, this.config) : acquireWorkspace(route.cwd, this.config);
     if (!this.daemons.has(ws.paths.hash)) {
@@ -123,7 +122,7 @@ export class CodexRuntime {
     if (!tool) throw new Error(`Unknown tool ${name}`);
     const { cwd, sessionId, operationId: explicitOperationId, ...args } = input;
     operationId = explicitOperationId || operationId;
-    const { record, state } = this.session(sessionId, cwd);
+    const { record, state, route } = this.session(sessionId, cwd);
     const journal = join(this.options.stateRoot, 'operations', `${hash(operationId || '')}.json`);
     const fingerprint = hash(JSON.stringify(canonicalJson({ name, input: { ...args, cwd: record.cwd, sessionId } })));
     if (MUTATIONS.has(name)) {
@@ -138,7 +137,6 @@ export class CodexRuntime {
     }
     try {
       const agent = { session: { id: state.sessionId, header: { cwd: record.cwd, delegationDepth: record.agentDepth || 0 }, deriveMessages: () => record.history } };
-      const route = resolveProject(record.cwd, this.options);
       const available = route.entry || existsSync(workspacePaths(record.cwd).dbPath);
       let externalBase;
       if (!available && tool.parameters.properties?.folder && typeof args.folder === 'string' && args.folder.trim()) {
@@ -151,7 +149,11 @@ export class CodexRuntime {
         if (MUTATIONS.has(name)) atomicJson(journal, { status: 'completed', fingerprint, result, at: Date.now() });
         return result;
       }
-      if (!externalBase && (available || name === 'memo_write')) this.workspace(record.cwd, { create: name === 'memo_write' });
+      // Bind this call to its already validated route. The next request resolves
+      // afresh so worktree changes and newly created child buckets stay visible.
+      if (!externalBase && (available || name === 'memo_write')) {
+        externalBase = this.workspace(record.cwd, { create: name === 'memo_write', route });
+      }
       const before = state.recentWrites.length;
       const base = externalBase || (!available && name === 'memo_buckets' ? { paths: workspacePaths(record.cwd) } : undefined);
       const value = await this.toolContext.run(base, () => tool.execute(args, { agent }));
@@ -214,7 +216,7 @@ export class CodexRuntime {
         pieces.push('【记忆河流】当前项目暂无记忆桶，首次成功写入时创建。');
         record.history.push(message);
       } else {
-        pieces.push(...await this.injection(record, state, [message]));
+        pieces.push(...await this.toolContext.run(this.workspace(record.cwd, { route }), () => this.injection(record, state, [message])));
       }
       result = { hookSpecificOutput: { hookEventName: name, additionalContext: pieces.join('\n\n') } };
     } else if (name === 'SessionStart') {

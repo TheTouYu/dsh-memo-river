@@ -43,14 +43,14 @@ const FORCE = flags.has('force')
 
 /** 解析 schemastery Config 的默认值（与插件运行时同一份 schema）。 */
 /* 提速资产（0916）：EMBED_STUB_URL 环境变量 → 走本地嵌入桩（setup-selftest 快循环用）。 */
-const config = ConfigSchema({ bucket: BUCKET, native: { vcpRoot: '/home/h/app/VCPToolBox' }, ...(process.env.EMBED_STUB_URL ? { embed: { apiUrl: process.env.EMBED_STUB_URL, apiKey: 'stub' } } : {}) })
+const config = ConfigSchema({ bucket: BUCKET, native: { vcpRoot: process.env.MEMO_VCP_ROOT ?? '/home/h/app/VCPToolBox' }, ...(process.env.EMBED_STUB_URL ? { embed: { apiUrl: process.env.EMBED_STUB_URL, apiKey: 'stub' } } : {}) })
 
 const paths = workspacePaths(CWD, BUCKET)
 ensureWorkspaceDirs(paths)
 const logger = new Logger(paths.logPath)
 const resolved = resolveEmbed(config, paths)
 if (resolved.source === 'none') {
-  console.error('❌ 嵌入未配置：检查 /home/h/app/VCPToolBox/config.env 的 API_URL / API_Key')
+  console.error('❌ 嵌入未配置：检查 VCP 根目录下的 config.env 的 API_URL / API_Key')
   process.exit(1)
 }
 console.log(`工作区: ${paths.root}`)

@@ -175,10 +175,15 @@ export function pipelineConfig(kbm: Record<string, unknown>): Record<string, unk
     transferTolerance: num(transfer.tolerance, 1e-9),
     localMassRatio: num(support.localMassRatio, 0.8),
     transferMassRatio: num(support.transferMassRatio, 0.9),
-    maxLevels: 3,
-    pyramidTopK: 10,
-    minEnergyRatio: 0.1,
-    layerDecay: 0.7,
+    maxLevels: num(source.maxLevels, 3),
+    pyramidTopK: num(source.pyramidTopK, 10),
+    minEnergyRatio: num(source.minEnergyRatio, 0.1),
+    layerDecay: num(source.layerDecay, 0.7),
+    minLayerExplainedEnergy: num(source.minLayerExplainedEnergy, 0.03),
+    seedContributionRatio: num(source.seedContributionRatio, 0.1),
+    seedContributionFloor: num(source.seedContributionFloor, 0.05),
+    tagRoutingMode: kbm.tagRoutingMode ?? 'warped_ags',
+    epaGateMode: kbm.epaGateMode ?? source.epaGateMode ?? 'backgroundRelative',
     activationMultiplier: Array.isArray(activation) ? activation : [0.5, 1.5],
     dynamicBoostRange: Array.isArray(dynBoost) ? dynBoost : [0.3, 2.0],
     coreBoostRange: Array.isArray(coreRange) ? coreRange : [1.2, 1.4],
@@ -198,11 +203,29 @@ export function pipelineConfig(kbm: Record<string, unknown>): Record<string, unk
     //   · dynamicWormholes: 上游缺省 true；显式 false 才关。
     factMatrixMode: kbm.factMatrixMode ?? 'vectors',
     similarityMode: rm.similarityMode ?? 'cosine',
-    maxProjectionNodes: Math.max(0, Math.floor(num(support.maxProjectionNodes, 256))),
+    maxFieldProjectionNodes: Math.max(0, Math.floor(num(support.maxProjectionNodes, 256))),
     spikeRouting: {
+      ...bag(kbm.spikeRouting),
       dynamicWormholes: bag(kbm.spikeRouting).dynamicWormholes !== false,
     },
   }
+}
+
+/** RiverMemoEngine._nativeConfig uses a flat camelCase contract, separate from the pipeline. */
+export function topologyConfig(kbm: Bag): Bag {
+  const rm = bag(kbm.riverMemo)
+  const config: Bag = { warpedChunks: rm.warpedChunks !== false }
+  for (const section of ['candidateSuperset', 'pathGeometry', 'relativeTopology', 'riverObservability', 'directAnchor', 'topology']) {
+    for (const [key, value] of Object.entries(bag(rm[section]))) {
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) continue
+      const name = ({ epsilon: 'omegaEpsilon', semanticThreshold: 'semanticAnchorThreshold',
+        semanticDiscount: 'semanticAnchorDiscount' } as Record<string, string>)[key] ?? key
+      if (/K$|^max(?:UnionCandidates|imumRiverEdges)$/.test(name) && !Number.isSafeInteger(value)) continue
+      if ((name === 'kappaRatio' || name === 'kappaEdge') && value === 0) continue
+      config[name] = value
+    }
+  }
+  return config
 }
 
 /* ────────────── 引擎 ────────────── */
@@ -277,6 +300,7 @@ export class MemoEngine {
   private diaryIndex: NativeVexusIndex | null = null
   private runtime: NativeKnowledgeRuntime | null = null
   private artifact: ArtifactState | null = null
+  private artifactRevision: string | null = null
   private readonly kbm: Record<string, unknown>
   private loadedChunkIds: number[] = []
   /**
@@ -482,14 +506,36 @@ export class MemoEngine {
   async ensureArtifactLocked(force = false): Promise<ArtifactState> {
     if (!this.tagIndex) throw new Error('engine-not-loaded')
     const ti = this.tagIndex
+    // The shared schema increments this on every files/chunks/tags/file_tags mutation.
+    // Missing revision, forced rebuilds and previously failed assets must retry.
+    const { store, modelSig, dimension } = this.options
+    const dbPath = store.dbPath
+    const corpus = store.kvGet('memo:corpus-revision')
+    // External producers may advance the tag generation without changing corpus rows.
+    const hasFacts = store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kbm_runtime_meta'").get()
+    const facts = hasFacts ? store.db.prepare("SELECT value FROM kbm_runtime_meta WHERE key='memo_tag_facts'").get()?.value : null
+    const revision = corpus == null ? null : corpus + '/' + (facts ?? '0')
+    if (!force && revision != null && revision === this.artifactRevision && this.artifact?.assets.geometry?.ok) {
+      return this.artifact
+    }
     const input = JSON.stringify({ modelSig: this.options.modelSig, effectiveConfig: this.kbm })
     const t0 = Date.now()
-    const result = (await this.withNative(() =>
-      ti.rebuildMemoArtifact(this.options.store.dbPath, input),
-    )) as NativeMemoArtifactBuildResult
-    const unchanged = !force && this.artifact?.artifactSig === result.artifactSig
-    const dbPath = this.options.store.dbPath
-    const modelSig = this.options.modelSig
+    const build = () => this.withNative(() => ti.rebuildMemoArtifact(dbPath, input))
+    const mod = this.mod
+    const geometryConfig = JSON.stringify(bag(this.kbm.geometry ?? this.kbm.intrinsicResidual))
+    let recovered: NativeGeometryResult | undefined
+    let result: NativeMemoArtifactBuildResult
+    try {
+      result = await build()
+    } catch (err) {
+      // Port of 170b5a9 for the local top-level geometry API. Only retry this conflict.
+      if (!mod?.runMemoGeometry || !String(err).includes('geometry facts are stale')) throw err
+      recovered = await this.withNative(() => mod.runMemoGeometry!(dbPath, modelSig, geometryConfig, dimension))
+      if (recovered.success === false) throw err
+      result = await build()
+    }
+    const unchanged = !recovered && !force && this.artifact?.artifactSig === result.artifactSig
+      && (!this.mod?.runMemoGeometry || this.artifact?.assets.geometry?.ok === true)
 
     const assets: ArtifactState['assets'] = unchanged && this.artifact
       ? this.artifact.assets
@@ -500,7 +546,6 @@ export class MemoEngine {
         }
 
     if (!unchanged || force) {
-      const mod = this.mod
       if (mod && typeof mod.runMemoGeometry === 'function') {
         /* ── reimpl 轨（VCP 2.0 P3）：几何资产单点 ──────────────────────────────
          * 内核把 EPA 基底 / 内生残差 / Tag 星团几何三件合成一次 AGS 任务；上游 2.0 里
@@ -511,11 +556,11 @@ export class MemoEngine {
          * 成本实测（1024 维）：30 tag ≈ 8ms、120 ≈ 25ms、300 ≈ 34ms、500 ≈ 51ms，
          * 命中缓存 2–9ms——只在 artifact 换代时跑，注入热路径可承受。 */
         try {
-          const geo = (await this.withNative(() =>
+          const geo = recovered ?? (await this.withNative(() =>
             mod.runMemoGeometry!(
               dbPath,
               modelSig,
-              JSON.stringify(bag(this.kbm.geometry)),
+              geometryConfig,
               this.options.dimension,
             ),
           )) as NativeGeometryResult
@@ -589,6 +634,11 @@ export class MemoEngine {
       }
     }
 
+    // Publishing new residuals changes the graph input. The first query must
+    // observe the same generation as subsequent ones, including after upgrades.
+    if (!recovered && !unchanged && assets.geometry?.ok) {
+      result = await this.withNative(() => ti.rebuildMemoArtifact(dbPath, input))
+    }
     const state: ArtifactState = {
       artifactSig: result.artifactSig,
       builtAt: Date.now(),
@@ -600,6 +650,7 @@ export class MemoEngine {
       sourceElapsedMs: result.elapsedMs,
       assets,
     }
+    this.artifactRevision = revision
     this.artifact = state
     return state
   }
@@ -611,6 +662,7 @@ export class MemoEngine {
     queryVector: Float32Array,
     coreTags: string[] = [],
     ghostTags: string[] = [],
+    ghostVectors: Float32Array = new Float32Array(0),
   ): Promise<{ metadata: Record<string, unknown>; enhancedVector: Float32Array; elapsedMs: number }> {
     if (!this.tagIndex || !this.artifact) throw new Error('artifact-not-ready')
     const ti = this.tagIndex
@@ -625,11 +677,11 @@ export class MemoEngine {
             queryId,
             queryText,
             coreTags,
-            ghostTags,
+            ghostTags: ghostTags.map(name => ({ name, isCore: coreTags.includes(name) })),
             config: pipelineConfig(this.kbm),
           }),
           queryVector,
-          new Float32Array(0),
+          ghostVectors,
         ),
       ),
     )
@@ -690,7 +742,8 @@ export class MemoEngine {
             observationHandle,
             dimension: this.options.dimension,
             topK: candidates.length,
-            includeTrace: true,
+            config: topologyConfig(this.kbm),
+            includeTrace: false,
             // 生产形状见 KnowledgeBaseManager.js:1664：重数据留在 Rust（observationHandle），
             // JS 侧只递空占位场 + 查询几何状态。
             query: { text: queryText, vector: [] },
