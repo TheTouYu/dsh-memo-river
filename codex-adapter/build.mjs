@@ -14,6 +14,10 @@ export function build(destination = join(packageRoot, '.dist', 'codex-marketplac
     filter: (path) => !relative(source, path).split(/[\\/]/).includes('node_modules') });
   copy(adapterRoot, join(output, 'codex-adapter'));
   copy(join(packageRoot, 'lib'), join(output, 'lib'));
+  // Keep the operator CLI separate from the MCP and hook entry points.
+  for (const file of ['scripts/riverfix.mjs', 'docs/RIVERMEMO-V6-2026-12-23.md']) {
+    if (existsSync(join(packageRoot, file))) copy(join(packageRoot, file), join(output, file));
+  }
   const acceptance = 'CODEX-ADAPTER-ACCEPTANCE-2026-11-25.md';
   if (existsSync(join(packageRoot, 'docs', acceptance))) {
     copy(join(packageRoot, 'docs', acceptance), join(output, 'docs', acceptance));

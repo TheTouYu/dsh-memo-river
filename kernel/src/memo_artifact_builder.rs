@@ -1,4 +1,4 @@
-//! memo_artifact_builder —— 对齐上游 9aa1f67（conservative-topology-v2.5-confidence-rrf）。
+//! memo_artifact_builder —— VCPToolBox cd199bb，钟形增益分流及 residual-view-v1。
 //!
 //! 移植原则：公式、系数、SQL、签名拼接逐字对齐上游；差异仅在刻意省略处并有注释。
 //! 上游 174a5e1→9aa1f67 增量：stable_sums 稳定分组求和、add_edge 改 Vec 收集后排序、
@@ -700,12 +700,31 @@ fn evaluate_pair_gains(
     pairs.iter().map(|&(a, b)| gain(a, b)).collect()
 }
 
-fn build_fact_matrix(
+type FactRows = HashMap<i64, HashMap<i64, f64>>;
+
+fn identity_only(config: &Value) -> std::result::Result<bool, String> {
+    let mode = &config["orderedCooccurrence"]["semanticGainMode"];
+    let split = match mode.as_str() {
+        None if mode.is_null() => false,
+        Some("legacy") => false,
+        Some("identityOnly") => true,
+        _ => return Err("Invalid orderedCooccurrence.semanticGainMode".into()),
+    };
+    Ok(split && semantic_gain_enabled(config))
+}
+
+#[cfg(test)]
+fn build_fact_matrix(rows: &[FileTag], source: &SemanticSource<'_>, anchor_gain: &HashMap<i64,f64>, config: &Value) -> std::result::Result<FactRows,String> {
+    build_fact_pair(rows, source, anchor_gain, config).map(|v| v.0)
+}
+
+fn build_fact_pair(
     rows: &[FileTag],
     source: &SemanticSource<'_>,
     anchor_gain: &HashMap<i64, f64>,
     config: &Value,
-) -> std::result::Result<HashMap<i64, HashMap<i64, f64>>, String> {
+) -> std::result::Result<(FactRows, Option<FactRows>), String> {
+    let mut plain = identity_only(config)?.then(Vec::new);
     let ordered = config.get("orderedCooccurrence").unwrap_or(&Value::Null);
     let forward_gain = number(ordered, &["forwardGain"], 1.0).max(0.0);
     let reverse_gain = number(ordered, &["reverseGain"], 0.42).clamp(
@@ -814,24 +833,37 @@ fn build_fact_matrix(
                             (base * dynamic_reverse * semantic).min(forward * reverse_guard);
                         add_edge(&mut matrix, left.tag_id, right.tag_id, forward);
                         add_edge(&mut matrix, right.tag_id, left.tag_id, backward);
+                        if let Some(raw) = &mut plain {
+                            let f = base * forward_gain;
+                            add_edge(raw, left.tag_id, right.tag_id, f);
+                            add_edge(raw, right.tag_id, left.tag_id, (base * dynamic_reverse).min(f * reverse_guard));
+                        }
                     } else {
                         let weight = 0.7 * 0.7 * semantic;
                         add_edge(&mut matrix, left.tag_id, right.tag_id, weight);
                         add_edge(&mut matrix, right.tag_id, left.tag_id, weight);
+                        if let Some(raw) = &mut plain {
+                            add_edge(raw, left.tag_id, right.tag_id, 0.7 * 0.7);
+                            add_edge(raw, right.tag_id, left.tag_id, 0.7 * 0.7);
+                        }
                     }
                 }
             }
         }
         offset = end;
     }
-    let mut output: HashMap<i64, HashMap<i64, f64>> = HashMap::new();
-    for ((source, target), weight) in stable_sums(matrix) {
-        output.entry(source).or_default().insert(target, weight);
-    }
-    Ok(output)
+    let collect = |edges| {
+        let mut output = FactRows::new();
+        for ((source, target), weight) in stable_sums(edges) {
+            output.entry(source).or_default().insert(target, weight);
+        }
+        output
+    };
+    Ok((collect(matrix), plain.map(collect)))
 }
 
 fn build_transport(
+    identity_fact: &HashMap<i64, HashMap<i64, f64>>,
     fact: &HashMap<i64, HashMap<i64, f64>>,
     anchor_gain: &HashMap<i64, f64>,
     config: &Value,
@@ -860,7 +892,12 @@ fn build_transport(
         for (target, compatibility) in edges {
             let evidence = (1.0 + compatibility.max(0.0) * evidence_compression).ln();
             let residual = anchor_gain.get(target).copied().unwrap_or(1.0);
-            let wormhole = evidence * residual >= tension_threshold;
+            let identity_evidence = if std::ptr::eq(identity_fact, fact) { evidence } else {
+                // A nonpositive semantic gain may have removed this edge only from identity.
+                identity_fact.get(source).and_then(|row| row.get(target))
+                    .map_or(-1.0, |w| (1.0 + w.max(0.0) * evidence_compression).ln())
+            };
+            let wormhole = identity_evidence >= 0.0 && identity_evidence * residual >= tension_threshold;
             let conductance = evidence * if wormhole { wormhole_gain } else { 1.0 };
             if conductance > 0.0 && conductance.is_finite() {
                 raw_rows
@@ -1091,6 +1128,7 @@ fn artifact_payload(
     artifact: &NativeArtifact,
     provenance: &BTreeMap<(i64, i64), Vec<ProvenanceContribution>>,
     metadata: &Value,
+    residual_view: &[(i64, f64)],
 ) -> Value {
     // 上游 9aa1f67 provenanceView.schema 已换代 file-mass-v2（[[fileId,mass]...] 二元组，
     // v9.2 的四元组 diary_name/path 随 FileTag 字段删除一并退役）。
@@ -1147,7 +1185,7 @@ fn artifact_payload(
             "generation": metadata["provenanceGeneration"],
             "edges": provenance_edges
         },
-        "rawResidualRatioView": [],
+        "rawResidualRatioView": residual_view,
         "anchorGainView": anchor_gain,
         "inboundMassView": inbound,
         "wormholeView": wormholes
@@ -1174,7 +1212,7 @@ fn run_build(
     let readonly = open_readonly(db_path)?;
     let mode = read_fact_matrix_mode(&input.effective_config)?;
     let rows = load_file_tags(&readonly)?;
-    let (anchor_gain, _raw_residuals, residual_sig) =
+    let (anchor_gain, raw_residuals, residual_sig) =
         load_anchor_gains(&readonly, &input.model_sig, mode)?;
     // vectors 档（缺省）：每个 Tag 向量在快照内读+单位化一次（memo_geometry 的
     // UnitVectorWorkspace，与 geometry 预计算同读法）；semantic 关闭时空工作区，
@@ -1204,13 +1242,14 @@ fn run_build(
             low_fallback: low_sim_fallback(&input.effective_config),
         },
     };
-    let fact = build_fact_matrix(&rows, &semantic_source, &anchor_gain, &input.effective_config)?;
+    let (fact, plain) = build_fact_pair(&rows, &semantic_source, &anchor_gain, &input.effective_config)?;
     drop(semantic_source);
     drop(vectors);
     drop(pairwise);
     let load_ms = started.elapsed().as_secs_f64() * 1000.0;
 
-    let (transport, wormholes) = build_transport(&fact, &anchor_gain, &input.effective_config);
+    let (transport, wormholes) = build_transport(&fact, plain.as_ref().unwrap_or(&fact), &anchor_gain, &input.effective_config);
+    drop(plain);
     drop(fact);
     let provenance = build_provenance(&rows, &input.effective_config);
     drop(rows);
@@ -1258,15 +1297,20 @@ fn run_build(
         ),
         24,
     );
+    // The actual ordered view is part of the snapshot, even when empty.
+    let mut residual_view: Vec<_> = raw_residuals.into_iter().collect();
+    residual_view.sort_unstable_by_key(|entry| entry.0);
+    let residual_digest = sha256_hex(&serde_json::to_vec(&residual_view).map_err(|e| e.to_string())?);
     let artifact_sig = hash_text(
         &format!(
-            "{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|residual-view-v1:{}",
             ALGORITHM_VERSION,
             source_artifact_sig,
             graph_digest,
             provenance_generation,
             database_generation,
-            config_hash
+            config_hash,
+            residual_digest
         ),
         48,
     );
@@ -1293,7 +1337,7 @@ fn run_build(
     // 注：artifact payload 的 metadata **不加任何键** —— diff-runner 对 payload 做全量深比对，
     // 多一个键即记「缺侧」（实测 2.0 metadata 13 键 vs 我方 13 键；曾加 2 个诊断键 ⇒ 缺侧）。
     // schema-v2 兜底标记改由 pipeline metadata 的 diagnostics 面外露（见 memo_pipeline.rs）。
-    let payload = artifact_payload(&native, &provenance, &metadata);
+    let payload = artifact_payload(&native, &provenance, &metadata, &residual_view);
     let raw = serde_json::to_vec(&payload)
         .map_err(|error| format!("encode native artifact payload failed: {}", error))?;
     drop(payload);
@@ -1483,8 +1527,8 @@ mod tests {
         let mut fact_b: HashMap<i64, HashMap<i64, f64>> = HashMap::new();
         fact_b.insert(20, HashMap::from([(10, 0.7)]));
         fact_b.insert(10, HashMap::from([(30, 1.5), (20, 0.5)]));
-        let (transport_a, _) = build_transport(&fact_a, &anchor, &config);
-        let (transport_b, _) = build_transport(&fact_b, &anchor, &config);
+        let (transport_a, _) = build_transport(&fact_a, &fact_a, &anchor, &config);
+        let (transport_b, _) = build_transport(&fact_b, &fact_b, &anchor, &config);
         assert_eq!(canonical_transport(&transport_a), canonical_transport(&transport_b));
     }
 
@@ -1524,6 +1568,17 @@ mod tests {
         let vectors_source = SemanticSource::Vectors { vectors: &vectors, low_fallback: 0.1 };
         let fact = build_fact_matrix(&rows, &vectors_source, &anchor, &config).unwrap();
         // 同向对的边权 = 纯 phi 结构（curve(≈1) = 0.5+0.8*exp(-(1-0.65)^2/(2*0.0625))）。
+        let split = json!({"orderedCooccurrence":{"semanticGain":{"enabled":true},"semanticGainMode":"identityOnly"}});
+        let (identity, raw) = build_fact_pair(&rows, &vectors_source, &anchor, &split).unwrap();
+        let plain = build_fact_matrix(&rows, &vectors_source, &anchor, &json!({})).unwrap();
+        assert_eq!(identity, fact);
+        assert_eq!(raw.unwrap(), plain);
+        assert_ne!(identity, plain);
+        assert!(!identity_only(&config).unwrap());
+        assert!(!identity_only(&json!({"orderedCooccurrence":{"semanticGainMode":"identityOnly"}})).unwrap());
+        assert!(identity_only(&json!({"orderedCooccurrence":{"semanticGainMode":"typo"}})).is_err());
+        let (_, holes) = build_transport(&FactRows::new(), &plain, &anchor, &json!({"v9":{"tensionThreshold":0}}));
+        assert!(holes.is_empty());
         let aligned = fact[&10][&20];
         // 正交对 curve(0)=0.5+0.8*exp(-0.65^2/0.125)。
         let orthogonal = fact[&10][&30];

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { recall } from '../lib/recall.js'
 import { measurePairCos } from '../lib/vitals.js'
 import { textEvidence, passage, wantsCurrent, evidenceBonus } from '../lib/evidence.js'
-import { pipelineConfig, topologyConfig } from '../lib/native.js'
+import { graphConfig, pipelineConfig, topologyConfig } from '../lib/native.js'
 
 let count = 0
 const eq = (seen, expected) => { assert.deepEqual(seen, expected); count++ }
@@ -22,6 +22,13 @@ eq(pipelineConfig(kbm).maxFieldProjectionNodes,17)
 eq(topologyConfig(kbm).omegaEpsilon,1e-8)
 eq(topologyConfig(kbm).semanticAnchorThreshold,0.437)
 eq(topologyConfig(kbm).maxUnionCandidates,128)
+const caps={riverMemo:{topology:{differentiaMixingCap:0,fieldResonanceCap:0}}}
+eq(topologyConfig(caps),{warpedChunks:true,differentiaMixingCap:0,fieldResonanceCap:0})
+eq(graphConfig(caps),{})
+eq(topologyConfig({riverMemo:{topology:{differentiaMixingCap:2,fieldResonanceCap:-1}}}),
+   {warpedChunks:true,differentiaMixingCap:1,fieldResonanceCap:0})
+eq(graphConfig({...caps,orderedCooccurrence:{semanticGainMode:'identityOnly'}}),
+   {orderedCooccurrence:{semanticGainMode:'identityOnly'}})
 
 const body = '# 手册\n\n' + '无关的旧背景。'.repeat(200) + '切换回滚保护需要预热。'
 const found = textEvidence('回滚保护',[{id:1,content:body}]).get(1)
@@ -63,4 +70,30 @@ deps.embed.embed = async texts => texts.map(()=>y)
 eq((await recall(deps,'引擎当前部署版本',{...opts,gate:true,passive:true})).fallbackReason,'gate-below-threshold')
 deps.embed.embed = async texts => texts.map(()=>new Float32Array([NaN,1]))
 eq((await recall(deps,'引擎',opts)).fallbackReason,'embed-invalid-vector')
+// An older passage supplies the only visible answer to one part of a query.
+// Other passages may be redundant, superseded or truncated by the budget.
+const floorRows = Array.from({length:60}, (_,i)=>({
+  id:i+1, file_id:i+1, content:['网关鉴权', '回滚步骤与鉴权', '网关鉴权', '昨日更新网关'][i] ?? '背景',
+  vector:new Float32Array([1,i*0.35]),
+}))
+const epoch = Date.now()
+const floorOwners = new Map(floorRows.map(({id})=>[id,{fileId:id,diaryName:'Test',
+  writtenAt:epoch-(id===4 ? 1 : 15)*86400000,path:id===4?'2026-11-22.md':'2026-11-07.md'}]))
+const floorDeps = {...deps, store:{...deps.store,chunks:()=>floorRows,chunkOwners:()=>floorOwners,supersessions:()=>new Map()},
+  embed:{embed:async texts=>texts.map(()=>x)}}
+const floor = async (k,more={}) => (await recall(floorDeps,'网关鉴权 回滚步骤',{...opts,k,passive:true,
+  recencyFloorDays:7,...more})).selected.map(r=>r.id)
+eq(await floor(2,{recencyFloorDays:0}),[1,2])
+eq(await floor(2),[1,2])
+eq(await floor(3),[1,2,4])
+floorRows[1].vector=new Float32Array([1,1.6])
+floorRows[3].vector=new Float32Array([1,2])
+eq(await floor(3),[1,3,2])
+floorRows[1].vector=new Float32Array([1,0.35])
+floorRows[3].vector=new Float32Array([1,1.05])
+eq(await floor(2,{timeRange:{from:'2026-11-07',to:'2026-11-07'}}),[1,2])
+floorRows[3].content='昨日更新网关及回滚步骤'
+eq(await floor(2),[1,4])
+floorDeps.store.supersessions=()=>new Map([[4,{newFileId:1}]])
+eq(await floor(2),[1,2])
 console.log('PASS',count,'recall controls')

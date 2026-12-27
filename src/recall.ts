@@ -13,6 +13,7 @@ import type { MemoEngine } from './native.js'
 import { evidenceBonus, passage, textEvidence, wantsCurrent, type Evidence } from './evidence.js'
 import { excerpt } from './render.js'
 import type { KnowledgeStore } from './store.js'
+import { digest, type Candidate } from './riverfix.js'
 import { applyUsageTieBreaker, type TieBreakerParams } from './tiebreaker.js'
 
 /**
@@ -147,6 +148,8 @@ export interface RecallCandidate {
 }
 
 export interface RecallOutcome {
+  /** Only for explicit, read-only local RiverFix experiments. */
+  probes?: RecallOutcome[]
   injected: boolean
   /** 未注入原因（§6.3：门控不过 → 清空 + fallbackReason）。 */
   fallbackReason: string | null
@@ -191,6 +194,8 @@ function stampOfRow(r: { writtenAt: number | null; title: string }): number {
 }
 
 export interface RecallOptions {
+  trace?: boolean | 'pool'
+  probes?: Candidate[]
   knnOnly?: boolean
   hybridEvidence?: boolean
   passive?: boolean
@@ -647,7 +652,8 @@ export async function recall(
         out =
           options.mode === 'dtsc'
             ? await engine.rerankDtsc(handle, { epa: pipe.metadata.epa ?? {}, pyramid: pipe.metadata.pyramid ?? {} }, cands)
-            : await engine.rerankTopologyV3(options.queryId, queryText, handle, pipe.metadata, cands)
+            : await engine.rerankTopologyV3(options.queryId, queryText, handle, pipe.metadata, cands,
+              !!options.trace, options.probes)
       }
       return { meta: pipe.metadata, readout: out, elapsedMs: pipe.elapsedMs }
     })
@@ -659,248 +665,282 @@ export async function recall(
     pipelineElapsedMs = observed.elapsedMs
 
     const candidates = knn.map((c) => ({ id: c.id, score: c.score }))
-    const results: Array<Record<string, unknown>> = Array.isArray(readout.results)
+    const baseline: Array<Record<string, unknown>> = Array.isArray(readout.results)
       ? (readout.results as Array<Record<string, unknown>>)
       : []
-    // 读出无结果时退回 KNN 基线（tagmemo 模式就是这条）
-    const rows: RecallCandidate[] = (results.length > 0
-      ? results
-      : candidates.map((c): Record<string, unknown> => ({ chunkId: c.id, score: c.score }))
-    )
-      .map((r) => {
-        const id = num(r.chunkId ?? r.id, -1)
-        const owner = owners.get(id)
-        const chunk = byId.get(id)
-        const knnScore = knnById.get(id) ?? 0
-        const rawScore = num(r.score, knnScore)
-        const rewardSuppressed = knnScore < options.minKnnForReward
-        const match = evidence.get(id)
-        const body = chunk?.content ?? ''
-        // Use relative document time only on current-state questions, among close matches.
-        const stamp = owner?.writtenAt ?? 0
-        const freshness = newest && stamp && match && knnScore >= retrievalMaxKnn - 0.1
-          ? 0.1 * Math.exp(-Math.max(0, newest - stamp) / 86_400_000) : 0
-        const matched = Array.isArray(r.matchedTags) ? (r.matchedTags as unknown[]).map((t) => String(t)) : []
-        return {
-          id,
-          fileId: owner?.fileId ?? -1,
-          writtenAt: owner?.writtenAt ?? null,
-          title: owner ? titleOf(owner.path) : `D${id}`,
-          diaryName: owner?.diaryName ?? '',
-          knnScore,
-          // §2.2 规则 4：低基数候选不发放结构奖励（把分数还原为 KNN，消除封顶偏置）
-          score: (rewardSuppressed ? knnScore : rawScore) + evidenceBonus(match) + freshness,
-          rawScore,
-          role: str(r.role, 'unranked'),
-          anchorBonus: num(r.anchorBonus),
-          topologyBonus: num(r.topologyBonus),
-          omega: typeof r.omega === 'number' ? r.omega : null,
-          riverRegime: typeof r.riverRegime === 'string' ? r.riverRegime : null,
-          matchedTags: matched,
-          rewardSuppressed,
-          body: options.passive && match ? passage(body, match, 800) : body,
-          preview: !options.passive && match ? passage(body, match, 120) : undefined,
-          evidence: match, freshness,
-        }
-      })
-      .filter((r) => byId.has(r.id))
-      .sort((a, b) => b.score - a.score)
-
-    if (rows.length === 0) return empty('no-candidates', { candidateCount: knn.length })
-
-    /* ④.6 G3 语料有效性（2026-10-15）：盖「已被取代」标。
-     *
-     * **只盖标不剔除**——被动注入的剔除由 `injector` 做（那里同时把被剔条目写进
-     * 「未注入明细」归因，满足不静默）；主动 `memo_recall` 原样返回、由渲染端展示
-     * 「⚠️已被 D<n> 取代」。读路径共用一份 outcome，剔除责任放**消费方**，才不会
-     * 出现「主动查历史也看不到全貌」。
-     *
-     * 全表读一次（表极小）后 Map 打点，不做 N 次查询；`supersessions()` 内部 JOIN files，
-     * 源篇被归档删除后的悬挂行自动不可见。 */
-    const superseded = store.supersessions()
-    if (superseded.size > 0) {
-      /* 继任篇的**展示口径**是 D 编号（= chunk id，与 memo_recall 输出一致），但 chunk id
-       * **不稳定**——`memo_update` 原地改写会换 chunk（D108 记过这个双口径）。所以表里存
-       * 的是稳定的 fileId，D 编号每次 recall 现算：fileId → 该篇当前 chunk id。 */
-      const dNumOfFile = new Map<number, number>()
-      for (const [chunkId, owner] of owners) if (!dNumOfFile.has(owner.fileId)) dNumOfFile.set(owner.fileId, chunkId)
-      for (const r of rows) {
-        const s = superseded.get(r.fileId)
-        if (!s) continue
-        r.supersededBy = s.newFileId
-        r.supersededByD = s.newFileId == null ? null : (dNumOfFile.get(s.newFileId) ?? null)
-      }
-    }
-
-    /* ④.5 票 05：Rust 读出后的**有界 tie-breaker**（options.tieBreaker 缺省/关闭 → applyUsageTieBreaker
-       原样返回同一引用，分数与顺序逐位不变）。只认台账**主动**信号，上界 cap=0.05（≪ 锚 0.18），
-       只在近似并列处翻序——细节与风险声明见 DESIGN「边界与不承诺」。 */
     const usageLedger = readUsageLedger(store)
-    const ranked = applyUsageTieBreaker(rows, usageLedger, options.tieBreaker, started)
-    // Preserve semantic precision at rank one. Reserve a complementary
-    // lexical seat only for a rare phrase, never an arbitrary newest diary.
-    const priority: number[] = []
-    if (hybrid && evidence.size) {
-      const valid = ranked.filter(r => r.supersededBy === undefined)
-      const semantic = valid.reduce<RecallCandidate | undefined>((best, r) =>
-        !best || r.score - evidenceBonus(r.evidence) - (r.freshness ?? 0) >
-          best.score - evidenceBonus(best.evidence) - (best.freshness ?? 0) ? r : best, undefined)
-      const lexical = valid.filter(r => r.evidence?.rarePhrase && r.evidence.terms.size > 1).sort((a,b) => b.evidence!.bm25 - a.evidence!.bm25)
-      const version = current && /版本|部署|发布|version|release/i.test(focus)
-        ? valid.filter(r => r.freshness && /(?:^|[^a-z0-9])v?\d+\.\d+/i.test(r.body.split('\n', 1)[0] || r.title))
-          .sort((a,b) => (b.writtenAt ?? 0) - (a.writtenAt ?? 0))[0] : undefined
-      const first = version ?? semantic
-      if (first && (first.knnScore >= options.minKnnForReward || version)) priority.push(first.id)
-      if (!version && lexical[0] && lexical[0].id !== priority[0] && options.k > 1) priority.push(lexical[0].id)
-    }
-    // Keep adaptive K for broad queries. On focused requests, extra slots must
-    // contain independent textual evidence or a strong semantic match.
-    const eligible = options.passive && hybrid && evidence.size && (options.adaptiveKRatio ?? 0) > 0 && (options.adaptiveKMax ?? 0) > options.k
-      ? ranked.filter((r,i) => priority.includes(r.id) || i < options.k || r.knnScore >= options.minKnnForReward || r.evidence?.rarePhrase)
-      : ranked
-
-    /* ⑤ 条数上限（票 03 自适应 K）+ 动态 K 倍率 + 预算截断（::Truncate：保 role 与首句）
-     *
-     * 自适应 K：候选池 ≥ ADAPTIVE_K_POOL_FLOOR 时，条数上限从固定 k 抬到
-     * clamp(ceil(池×adaptiveKRatio), k, adaptiveKMax)——只升不降；池 <5（稀疏桶）保持
-     * 固定 k，旧行为逐位不变。定标依据与回滚开关见 config.ts adaptiveKRatio 注释。
-     * **预算绝不让步**：这里只抬「条数上限」，总预算仍由下方逐条 cost 校验兜底
-     * （超预算先截首句、再丢 token-budget）——k 再大也装不超 tokenBudget。
-     * dynamicK 倍率语义不变：先定基数 kBase，再乘倍率取整（≥1）。 */
-    const selection = selectCandidates(eligible, {
-      priority,
-      k: options.k,
-      dynamicK: options.dynamicK,
-      adaptiveKRatio: options.adaptiveKRatio ?? 0,
-      adaptiveKMax: options.adaptiveKMax ?? 0,
-      tokenBudget: options.tokenBudget,
-      selectionWeights: options.selectionWeights,
-      ledger: usageLedger,
-      now: started,
-    })
-    const { selected, dropped, kEff, kBase } = selection
-    if (eligible !== ranked) {
-      const keep = new Set(eligible.map(r => r.id))
-      for (const r of ranked) if (!keep.has(r.id)) dropped.push({ id:r.id, title:r.title, reason:'weak-evidence' })
-    }
-    const poolSize = selection.pool
-    let used = selection.used
-
-    /* ⑥ 近因保底（recency floor）：k-limit/预算把最近 N 天内的最新日记挤出入选集时，
-       给它保留一席——挤掉分数最低席，绝不挤 top1；入选集不足 2 席（唯一位）时不启动。
-       新鲜度判据 = 写入时间戳（files.updated_at，毫秒）——标题日期只有天粒度，
-       同日平局会按分数序取「最新那天里分数最高的」，把真正最新写的挤掉（2026-09-14 生产实锤：
-       3 分钟前刚写的 D19 落选）。时间戳缺失（老数据）退回标题日期。 */
-    if ((options.recencyFloorDays ?? 0) > 0 && selected.length >= 2) {
-      const stampOf = (r: RecallCandidate): number => r.writtenAt ?? diaryDateMs(r.title)
-      const dated = ranked.filter(r => stampOf(r) > 0 && r.supersededBy === undefined)
-      if (dated.length > 0) {
-        const freshest = dated.reduce((a, b) => (stampOf(a) >= stampOf(b) ? a : b))
-        const ageMs = Date.now() - stampOf(freshest)
-        const floorMs = (options.recencyFloorDays ?? 0) * 86_400_000
-        if (ageMs >= 0 && ageMs <= floorMs && !selected.some((s) => s.fileId === freshest.fileId)) {
-          /* 挤「分数最低席」：票 04 权重重排后 selected 未必按分数序，末位≠最低分——
-             从尾部向前找严格更低分（旧行为=分数序时退化为末位，逐位等价）。 */
-          let evictIdx = selected.length - 1
-          for (let i = selected.length - 2; i >= 1; i--) {
-            if (selected[i]!.score < selected[evictIdx]!.score) evictIdx = i
+    const superseded = store.supersessions()
+    const full = options.trace === 'pool' || !!options.probes?.length
+    const controlId = full ? digest([readout.artifactSig,options.queryId,queryVector,readout.fixGeneration,
+      baseline.map(r=>[r.chunkId,r.score]),[...usageLedger]]) : undefined
+    const settle = (results: Array<Record<string,unknown>>, proposed?:Candidate): RecallOutcome => {
+      // 读出无结果时退回 KNN 基线（tagmemo 模式就是这条）
+      const rows: RecallCandidate[] = (results.length > 0
+        ? results
+        : candidates.map((c): Record<string, unknown> => ({ chunkId: c.id, score: c.score }))
+      )
+        .map((r) => {
+          const id = num(r.chunkId ?? r.id, -1)
+          const owner = owners.get(id)
+          const chunk = byId.get(id)
+          const knnScore = knnById.get(id) ?? 0
+          const rawScore = num(r.score, knnScore)
+          const rewardSuppressed = knnScore < options.minKnnForReward
+          const match = evidence.get(id)
+          const body = chunk?.content ?? ''
+          // Use relative document time only on current-state questions, among close matches.
+          const stamp = owner?.writtenAt ?? 0
+          const freshness = newest && stamp && match && knnScore >= retrievalMaxKnn - 0.1
+            ? 0.1 * Math.exp(-Math.max(0, newest - stamp) / 86_400_000) : 0
+          const matched = Array.isArray(r.matchedTags) ? (r.matchedTags as unknown[]).map((t) => String(t)) : []
+          return {
+            id,
+            fileId: owner?.fileId ?? -1,
+            writtenAt: owner?.writtenAt ?? null,
+            title: owner ? titleOf(owner.path) : `D${id}`,
+            diaryName: owner?.diaryName ?? '',
+            knnScore,
+            // §2.2 规则 4：低基数候选不发放结构奖励（把分数还原为 KNN，消除封顶偏置）
+            score: (rewardSuppressed ? knnScore : rawScore) + evidenceBonus(match) + freshness,
+            rawScore,
+            role: str(r.role, 'unranked'),
+            anchorBonus: num(r.anchorBonus),
+            topologyBonus: num(r.topologyBonus),
+            omega: typeof r.omega === 'number' ? r.omega : null,
+            riverRegime: typeof r.riverRegime === 'string' ? r.riverRegime : null,
+            matchedTags: matched,
+            rewardSuppressed,
+            body: options.passive && match ? passage(body, match, 800) : body,
+            preview: !options.passive && match ? passage(body, match, 120) : undefined,
+            evidence: match, freshness,
           }
-          const evicted = selected[evictIdx]!
-          const cost = (r: RecallCandidate) => estimateTokens(excerpt(r.body)) + estimateTokens(r.title) + 24
-          const retained = used - cost(evicted)
-          const trim = retained + cost(freshest) > options.tokenBudget
-          const replacement = trim ? { ...freshest, body: firstSentence(freshest.body), preview: undefined } : freshest
-          if (retained + cost(replacement) <= options.tokenBudget) {
-            selected.splice(evictIdx, 1)
-            selected.push({ ...replacement, floorPulled: true })
-            used = retained + cost(replacement)
-            const index = dropped.findIndex(d => d.id === freshest.id)
-            if (index >= 0) dropped.splice(index, 1)
-            dropped.push({ id: evicted.id, title: evicted.title, reason: 'recency-floor-evicted' })
-            if (trim) dropped.push({ id: freshest.id, title: freshest.title, reason: 'truncated-to-first-sentence' })
+        })
+        .filter((r) => byId.has(r.id))
+        .sort((a, b) => b.score - a.score)
+
+      if (rows.length === 0) return empty('no-candidates', { candidateCount: knn.length })
+
+      /* ④.6 G3 语料有效性（2026-10-15）：盖「已被取代」标。
+       *
+       * **只盖标不剔除**——被动注入的剔除由 `injector` 做（那里同时把被剔条目写进
+       * 「未注入明细」归因，满足不静默）；主动 `memo_recall` 原样返回、由渲染端展示
+       * 「⚠️已被 D<n> 取代」。读路径共用一份 outcome，剔除责任放**消费方**，才不会
+       * 出现「主动查历史也看不到全貌」。
+       *
+       * 全表读一次（表极小）后 Map 打点，不做 N 次查询；`supersessions()` 内部 JOIN files，
+       * 源篇被归档删除后的悬挂行自动不可见。 */
+      if (superseded.size > 0) {
+        /* 继任篇的**展示口径**是 D 编号（= chunk id，与 memo_recall 输出一致），但 chunk id
+         * **不稳定**——`memo_update` 原地改写会换 chunk（D108 记过这个双口径）。所以表里存
+         * 的是稳定的 fileId，D 编号每次 recall 现算：fileId → 该篇当前 chunk id。 */
+        const dNumOfFile = new Map<number, number>()
+        for (const [chunkId, owner] of owners) if (!dNumOfFile.has(owner.fileId)) dNumOfFile.set(owner.fileId, chunkId)
+        for (const r of rows) {
+          const s = superseded.get(r.fileId)
+          if (!s) continue
+          r.supersededBy = s.newFileId
+          r.supersededByD = s.newFileId == null ? null : (dNumOfFile.get(s.newFileId) ?? null)
+        }
+      }
+
+      /* ④.5 票 05：Rust 读出后的**有界 tie-breaker**（options.tieBreaker 缺省/关闭 → applyUsageTieBreaker
+         原样返回同一引用，分数与顺序逐位不变）。只认台账**主动**信号，上界 cap=0.05（≪ 锚 0.18），
+         只在近似并列处翻序——细节与风险声明见 DESIGN「边界与不承诺」。 */
+      const ranked = applyUsageTieBreaker(rows, usageLedger, options.tieBreaker, started)
+      // Preserve semantic precision at rank one. Reserve a complementary
+      // lexical seat only for a rare phrase, never an arbitrary newest diary.
+      const priority: number[] = []
+      if (hybrid && evidence.size) {
+        const valid = ranked.filter(r => r.supersededBy === undefined)
+        const semantic = valid.reduce<RecallCandidate | undefined>((best, r) =>
+          !best || r.score - evidenceBonus(r.evidence) - (r.freshness ?? 0) >
+            best.score - evidenceBonus(best.evidence) - (best.freshness ?? 0) ? r : best, undefined)
+        const lexical = valid.filter(r => r.evidence?.rarePhrase && r.evidence.terms.size > 1).sort((a,b) => b.evidence!.bm25 - a.evidence!.bm25)
+        const version = current && /版本|部署|发布|version|release/i.test(focus)
+          ? valid.filter(r => r.freshness && /(?:^|[^a-z0-9])v?\d+\.\d+/i.test(r.body.split('\n', 1)[0] || r.title))
+            .sort((a,b) => (b.writtenAt ?? 0) - (a.writtenAt ?? 0))[0] : undefined
+        const first = version ?? semantic
+        if (first && (first.knnScore >= options.minKnnForReward || version)) priority.push(first.id)
+        if (!version && lexical[0] && lexical[0].id !== priority[0] && options.k > 1) priority.push(lexical[0].id)
+      }
+      // Keep adaptive K for broad queries. On focused requests, extra slots must
+      // contain independent textual evidence or a strong semantic match.
+      const eligible = options.passive && hybrid && evidence.size && (options.adaptiveKRatio ?? 0) > 0 && (options.adaptiveKMax ?? 0) > options.k
+        ? ranked.filter((r,i) => priority.includes(r.id) || i < options.k || r.knnScore >= options.minKnnForReward || r.evidence?.rarePhrase)
+        : ranked
+
+      /* ⑤ 条数上限（票 03 自适应 K）+ 动态 K 倍率 + 预算截断（::Truncate：保 role 与首句）
+       *
+       * 自适应 K：候选池 ≥ ADAPTIVE_K_POOL_FLOOR 时，条数上限从固定 k 抬到
+       * clamp(ceil(池×adaptiveKRatio), k, adaptiveKMax)——只升不降；池 <5（稀疏桶）保持
+       * 固定 k，旧行为逐位不变。定标依据与回滚开关见 config.ts adaptiveKRatio 注释。
+       * **预算绝不让步**：这里只抬「条数上限」，总预算仍由下方逐条 cost 校验兜底
+       * （超预算先截首句、再丢 token-budget）——k 再大也装不超 tokenBudget。
+       * dynamicK 倍率语义不变：先定基数 kBase，再乘倍率取整（≥1）。 */
+      const selection = selectCandidates(eligible, {
+        priority,
+        k: options.k,
+        dynamicK: options.dynamicK,
+        adaptiveKRatio: options.adaptiveKRatio ?? 0,
+        adaptiveKMax: options.adaptiveKMax ?? 0,
+        tokenBudget: options.tokenBudget,
+        selectionWeights: options.selectionWeights,
+        ledger: usageLedger,
+        now: started,
+      })
+      const { selected, dropped, kEff, kBase } = selection
+      if (eligible !== ranked) {
+        const keep = new Set(eligible.map(r => r.id))
+        for (const r of ranked) if (!keep.has(r.id)) dropped.push({ id:r.id, title:r.title, reason:'weak-evidence' })
+      }
+      const poolSize = selection.pool
+      let used = selection.used
+
+      /* ⑥ 近因保底（recency floor）：k-limit/预算把最近 N 天内的最新日记挤出入选集时，
+         优先挤掉不损失独有证据的最低分席，绝不挤 top1；唯一位时不启动。
+         新鲜度判据 = 写入时间戳（files.updated_at，毫秒）——标题日期只有天粒度，
+         同日平局会按分数序取「最新那天里分数最高的」，把真正最新写的挤掉（2026-09-14 生产实锤：
+         3 分钟前刚写的 D19 落选）。时间戳缺失（老数据）退回标题日期。 */
+      const floorProtected: number[] = []
+      if ((options.recencyFloorDays ?? 0) > 0 && selected.length >= 2) {
+        const stampOf = (r: RecallCandidate): number => r.writtenAt ?? diaryDateMs(r.title)
+        const dated = ranked.filter(r => stampOf(r) > 0 && r.supersededBy === undefined)
+        if (dated.length > 0) {
+          const freshest = dated.reduce((a, b) => (stampOf(a) >= stampOf(b) ? a : b))
+          const ageMs = started - stampOf(freshest)
+          const floorMs = (options.recencyFloorDays ?? 0) * 86_400_000
+          if (ageMs >= 0 && ageMs <= floorMs && !selected.some((s) => s.fileId === freshest.fileId)) {
+            // Compare the actual excerpts *after* budget trimming. A term in a
+            // hidden paragraph cannot stand in for an answer the reader lost.
+            const cost = (r: RecallCandidate) => estimateTokens(excerpt(r.body)) + estimateTokens(r.title) + 24
+            const seats = selected.map((row,i)=>({row,i})).slice(1)
+              .sort((a,b)=>a.row.score-b.row.score || b.i-a.i)
+            const visible = selected.map(r=>excerpt(r.body).toLowerCase())
+            for (const {row: evicted, i: evictIdx} of seats) {
+              // A protected lexical seat must not displace a stronger semantic
+              // answer instead. Only fall back to another weak/redundant seat.
+              if (floorProtected.length && !evicted.rewardSuppressed && freshest.rewardSuppressed) continue
+              const retained = used - cost(evicted)
+              const trim = retained + cost(freshest) > options.tokenBudget
+              const replacement = trim ? { ...freshest, body: firstSentence(freshest.body), preview: undefined } : freshest
+              if (retained + cost(replacement) > options.tokenBudget) continue
+              const incoming = excerpt(replacement.body).toLowerCase()
+              if (evicted.supersededBy === undefined && evicted.evidence &&
+                  [...evicted.evidence.terms].some(([term,idf]) =>
+                    idf > 3 && !/^\d+$/.test(term) && visible[evictIdx].includes(term) &&
+                    !incoming.includes(term) && !visible.some((text,i) =>
+                      i !== evictIdx && selected[i].supersededBy === undefined && text.includes(term)))) {
+                floorProtected.push(evicted.id)
+                continue
+              }
+              selected.splice(evictIdx, 1)
+              selected.push({ ...replacement, floorPulled: true })
+              used = retained + cost(replacement)
+              const index = dropped.findIndex(d => d.id === freshest.id)
+              if (index >= 0) dropped.splice(index, 1)
+              dropped.push({ id: evicted.id, title: evicted.title, reason: 'recency-floor-evicted' })
+              if (trim) dropped.push({ id: freshest.id, title: freshest.title, reason: 'truncated-to-first-sentence' })
+              break
+            }
           }
         }
       }
-    }
 
-    // 读出的 Ω 有两种形状：数字，或 {omega, omegaEdge, omegaEmerge, omegaFlow, regime, ...} 观测包
-    // （§2.3 的 Ω 公式在 riverObservability 上）。两种都要吃得下。
-    let omegaValue: number | null = null
-    let regimeValue = ''
-    const rawOmega = readout.omega
-    if (typeof rawOmega === 'number' && Number.isFinite(rawOmega)) {
-      omegaValue = rawOmega
-    } else if (rawOmega && typeof rawOmega === 'object') {
-      const o = rawOmega as Record<string, unknown>
-      if (typeof o.omega === 'number' && Number.isFinite(o.omega)) omegaValue = o.omega
-      regimeValue = str(o.regime, '')
-    }
-    if (!regimeValue) {
-      const omegaStats = readout.omegaStats
-      if (omegaStats && typeof omegaStats === 'object') regimeValue = str((omegaStats as Record<string, unknown>).regime, '')
-    }
-    regimeValue = regimeValue || str(readout.regime, '') || rows[0]?.riverRegime || ''
+      // 读出的 Ω 有两种形状：数字，或 {omega, omegaEdge, omegaEmerge, omegaFlow, regime, ...} 观测包
+      // （§2.3 的 Ω 公式在 riverObservability 上）。两种都要吃得下。
+      let omegaValue: number | null = null
+      let regimeValue = ''
+      const rawOmega = readout.omega
+      if (typeof rawOmega === 'number' && Number.isFinite(rawOmega)) {
+        omegaValue = rawOmega
+      } else if (rawOmega && typeof rawOmega === 'object') {
+        const o = rawOmega as Record<string, unknown>
+        if (typeof o.omega === 'number' && Number.isFinite(o.omega)) omegaValue = o.omega
+        regimeValue = str(o.regime, '')
+      }
+      if (!regimeValue) {
+        const omegaStats = readout.omegaStats
+        if (omegaStats && typeof omegaStats === 'object') regimeValue = str((omegaStats as Record<string, unknown>).regime, '')
+      }
+      regimeValue = regimeValue || str(readout.regime, '') || rows[0]?.riverRegime || ''
 
-    return {
-      injected: selected.length > 0,
-      fallbackReason: selected.length === 0 ? 'budget-exhausted' : null,
-      gate: {
-        passed: true,
-        maxKnn: gateMaxKnn,
-        threshold: options.gateThreshold,
-        enabled: options.gate,
-        gateVector: options.gate ? gateVector : 'none',
-        retrievalMaxKnn,
-      },
-      mode: options.mode,
-      omega: omegaValue,
-      regime: regimeValue || null,
-      dynamicK: options.dynamicK,
-      candidateCount: rows.length,
-      candidates: rows,
-      selected,
-      dropped,
-      diagnostics: {
-        ...diagnostics,
-        gateVector: options.gate ? gateVector : 'none',
-        gateMaxKnn,
-        retrievalMaxKnn,
-        pipelineElapsedMs,
-        // 票 03：选择阶段留痕（inject 日志的 candidates/dropped 之外的口径自检素材）
-        kEff,
-        kBase,
-        adaptivePool: poolSize,
-        // 票 04：权重执行留痕（on/recencyBoosted/exposurePenalized/maxPenalty/tagDemotions）
-        selectionWeights: selection.weights,
-        readoutDiagnostics: readout.diagnostics ?? null,
-        /* 票 01（corpus-governance-0926）：查询形态取证。
-         * Rust 侧 `query_morphology` 一直随结果序列化（rivermemo_topology_v3.rs:2835，字段见 :2122-2138），
-         * 但 TS 只消费了 `queryMode` 字符串 —— 形态**是图拓扑派生的**（logits 由 shallow_energy_ratio /
-         * energy_concentration / effective_depth / chainness… 算出，:2088-2100，与查询文本措辞无关），
-         * 而 `queryMode == "atomic"` 时 `structural_explanation` 结构性不可达（:2231/:2238）。
-         * 透出权重与各分量，才能在**不重建 vexus-lite** 的前提下判读「三级证据为何只到两级」。 */
-        queryMode: (readout.queryMode as string | undefined) ?? null,
-        queryMorphology: readout.queryMorphology ?? null,
-        fieldTrusted: (meta.diagnostics as Record<string, unknown> | undefined)?.fieldTrusted ?? null,
-        fieldEntropy: (meta.diagnostics as Record<string, unknown> | undefined)?.fieldEntropy ?? null,
-        enhancedVectorCos,
-        algorithm: readout.algorithmVersion ?? null,
-        pipeline: meta.algorithmVersion ?? null,
-        tagRouting: (meta.diagnostics as Record<string, unknown> | undefined)?.tagRouting ?? null,
-        chunkRouting: (readout.parameters as Record<string, unknown> | undefined)?.chunkRouting ?? null,
-        omegaComponents: rawOmega ?? null,
-        calibration: (readout.parameters as Record<string, unknown> | undefined)?.queryCalibration ?? null,
-        effectiveConfig: (readout.parameters as Record<string, unknown> | undefined)?.parsedConfig ?? null,
-        priority, hybrid: Boolean(hybrid), current: Boolean(current), lexicalCandidates: evidence.size,
-        selection: selected.map(r => ({ id:r.id, raw:r.rawScore, bm25:r.evidence?.bm25 ?? 0,
-          lexicalBonus:evidenceBonus(r.evidence), freshness:r.freshness, suppressed:r.rewardSuppressed })),
-        validChunks: chunks.length,
-        rewardSuppressed: rows.filter(r => r.rewardSuppressed).length,
-        geometry: engine.artifactState?.assets?.geometry ?? null,
-        artifactSig: engine.artifactState?.artifactSig ?? null,
-      },
-      elapsedMs: Date.now() - started,
+      return {
+        injected: selected.length > 0,
+        fallbackReason: selected.length === 0 ? 'budget-exhausted' : null,
+        gate: {
+          passed: true,
+          maxKnn: gateMaxKnn,
+          threshold: options.gateThreshold,
+          enabled: options.gate,
+          gateVector: options.gate ? gateVector : 'none',
+          retrievalMaxKnn,
+        },
+        mode: options.mode,
+        omega: omegaValue,
+        regime: regimeValue || null,
+        dynamicK: options.dynamicK,
+        candidateCount: rows.length,
+        candidates: rows,
+        selected,
+        dropped,
+        diagnostics: {
+          ...diagnostics,
+          gateVector: options.gate ? gateVector : 'none',
+          gateMaxKnn,
+          retrievalMaxKnn,
+          pipelineElapsedMs,
+          // 票 03：选择阶段留痕（inject 日志的 candidates/dropped 之外的口径自检素材）
+          kEff,
+          kBase,
+          adaptivePool: poolSize,
+          // 票 04：权重执行留痕（on/recencyBoosted/exposurePenalized/maxPenalty/tagDemotions）
+          selectionWeights: selection.weights,
+          readoutDiagnostics: readout.diagnostics ?? null,
+          controlId,
+          fixState: proposed ? 'probe' : readout.fixState,
+          fixGeneration: proposed?.snapshot.generation ?? readout.fixGeneration,
+          fixCandidateId: proposed?.snapshot.id ?? readout.fixCandidateId,
+          ...(options.trace || full ? {
+            parameters: readout.parameters,
+            nativeScores: full ? results : results.filter(r=>selected.some(s=>s.id === r.chunkId)),
+            knnOrder: full ? knn.map(r=>r.id) : undefined,
+          } : {}),
+          /* 票 01（corpus-governance-0926）：查询形态取证。
+           * Rust 侧 `query_morphology` 一直随结果序列化（rivermemo_topology_v3.rs:2835，字段见 :2122-2138），
+           * 但 TS 只消费了 `queryMode` 字符串 —— 形态**是图拓扑派生的**（logits 由 shallow_energy_ratio /
+           * energy_concentration / effective_depth / chainness… 算出，:2088-2100，与查询文本措辞无关），
+           * 而 `queryMode == "atomic"` 时 `structural_explanation` 结构性不可达（:2231/:2238）。
+           * 透出权重与各分量，才能在**不重建 vexus-lite** 的前提下判读「三级证据为何只到两级」。 */
+          queryMode: (readout.queryMode as string | undefined) ?? null,
+          queryMorphology: readout.queryMorphology ?? null,
+          fieldTrusted: (meta.diagnostics as Record<string, unknown> | undefined)?.fieldTrusted ?? null,
+          fieldEntropy: (meta.diagnostics as Record<string, unknown> | undefined)?.fieldEntropy ?? null,
+          enhancedVectorCos,
+          algorithm: readout.algorithmVersion ?? null,
+          pipeline: meta.algorithmVersion ?? null,
+          tagRouting: (meta.diagnostics as Record<string, unknown> | undefined)?.tagRouting ?? null,
+          chunkRouting: (readout.parameters as Record<string, unknown> | undefined)?.chunkRouting ?? null,
+          omegaComponents: rawOmega ?? null,
+          calibration: (readout.parameters as Record<string, unknown> | undefined)?.queryCalibration ?? null,
+          effectiveConfig: (readout.parameters as Record<string, unknown> | undefined)?.parsedConfig ?? null,
+          priority, floorProtected, hybrid: Boolean(hybrid), current: Boolean(current), lexicalCandidates: evidence.size,
+          selection: selected.map(r => ({ id:r.id, raw:r.rawScore, bm25:r.evidence?.bm25 ?? 0,
+            lexicalBonus:evidenceBonus(r.evidence), freshness:r.freshness, suppressed:r.rewardSuppressed })),
+          validChunks: chunks.length,
+          rewardSuppressed: rows.filter(r => r.rewardSuppressed).length,
+          geometry: engine.artifactState?.assets?.geometry ?? null,
+          artifactSig: engine.artifactState?.artifactSig ?? null,
+        },
+        elapsedMs: Date.now() - started,
+      }
     }
+    const result = settle(baseline)
+    if (options.probes?.length) {
+      const arms = readout.probes
+      if (!Array.isArray(arms) || arms.length !== options.probes.length) throw Error('RF_PROBE_MISSING')
+      result.probes = arms.map((rows,i)=>settle(rows,options.probes![i]))
+    }
+    return result
   } catch (e) {
     return empty(`native-failed: ${str((e as Error)?.message, 'unknown')}`)
   }

@@ -1,4 +1,4 @@
-// Adapted from lioensky/VCPToolBox 08d0477 (CC BY-NC-SA 4.0). See ../UPSTREAM.md.
+// Adapted from lioensky/VCPToolBox cd199bb (CC BY-NC-SA 4.0). See ../UPSTREAM.md.
 use crate::memo_vector_pool::{ensure_tag_vectors_loaded, TagVectorPool};
 use crate::rivermemo_topology_v3::{
     clamp01, load_artifact_from_runtime, positive, MemoRuntime, NativeArtifact, QueryCalibration,
@@ -209,6 +209,10 @@ struct NativeInput {
     top_k: usize,
     #[serde(default)]
     include_trace: bool,
+    #[serde(default)]
+    fix: crate::riverfix::Snapshot,
+    #[serde(default)]
+    probes: Vec<crate::riverfix::Snapshot>,
     query: QueryInput,
     #[serde(default)]
     denoised_vector: Vec<f32>,
@@ -320,6 +324,8 @@ struct SourceProvenance {
 #[serde(default, rename_all = "camelCase")]
 struct NativeConfig {
     warped_chunks: bool,
+    differentia_mixing_cap: f64,
+    field_resonance_cap: f64,
     query_k: usize,
     denoised_k: usize,
     local_field_k: usize,
@@ -374,6 +380,8 @@ impl Default for NativeConfig {
     fn default() -> Self {
         Self {
             warped_chunks: false,
+            differentia_mixing_cap: 0.5,
+            field_resonance_cap: 0.03,
             query_k: 100,
             denoised_k: 100,
             local_field_k: 100,
@@ -1003,6 +1011,8 @@ fn branch_confidence(topology: &TopologyOutput, mode: &str) -> f64 {
 
 #[derive(Clone, Default)]
 struct GenusEvidence {
+    fix: Vec<(i64,crate::riverfix::Evidence)>,
+    counter: Option<CounterWitness>,
     // The weakest parent affinity determines the conjunction.
     limiting: Option<(i64, f64, Option<(usize, f64)>, f64)>,
     missing_parent: Option<i64>,
@@ -1034,11 +1044,16 @@ fn exact_focus_targets(input: &NativeInput, active: &HashMap<(i64, i64), f64>) -
 
 fn genus_evidence(curve: &Curve, input: &NativeInput, vectors: &TagVectorPool,
     cosines: &CosineCache) -> GenusEvidence {
+    genus_for_parents(curve, input, vectors, cosines, &input.calibration.superseded_ids)
+}
+
+fn genus_for_parents(curve: &Curve, input: &NativeInput, vectors: &TagVectorPool,
+    cosines: &CosineCache, ids: &[i64]) -> GenusEvidence {
     let mut result = GenusEvidence::default();
     let calibration = &input.calibration;
     if calibration.differentia_confidence <= 0.0 || calibration.differentia_vector.is_empty()
         || calibration.differentia_vector.len() != input.query.vector.len() { return result; }
-    for &id in &calibration.superseded_ids {
+    for &id in ids {
         let Some(parent) = vectors.get(&id) else {
             // Legacy callers may not carry the pipeline pool. Never fetch for this gate.
             return GenusEvidence { missing_parent: Some(id), ..Default::default() };
@@ -1055,13 +1070,40 @@ fn genus_evidence(curve: &Curve, input: &NativeInput, vectors: &TagVectorPool,
     result
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CounterWitness {
+    source_id: i64,
+    target_id: i64,
+    weight: f64,
+    natural_gate: f64,
+    protected: bool,
+}
+
 impl GenusEvidence {
+    // Capture G before positive witnesses. Resolve the hop override only once gate() is read.
+    fn capture_counter(&mut self, fix: &crate::riverfix::WitnessIndex, tags: &[TagData], focus: Option<i64>) {
+        let Some(target_id) = focus.filter(|id| *id > 0) else { return };
+        let Some((source_id, weight)) = tags.iter().filter_map(|tag| {
+            fix.link_weight(tag.id, target_id).filter(|w| *w < 0.0).map(|w| (tag.id, w))
+        }).min_by(|a,b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0))) else { return };
+        self.counter = Some(CounterWitness { source_id, target_id, weight,
+            natural_gate: self.base_gate(), protected: tags.iter().any(|tag| tag.id == target_id) });
+    }
     fn base_gate(&self) -> f64 {
         self.limiting.as_ref().map_or(1.0, |p| clamp01((p.3 - 0.50) / 0.22))
     }
 
-    fn gate(&self) -> f64 {
+    fn before_counter(&self) -> f64 {
         if self.exact_focus_target.is_some() { 1.0 } else { self.base_gate() }
+    }
+
+    fn gate(&self) -> f64 {
+        let live = self.before_counter();
+        let Some(c) = self.counter.filter(|c| !c.protected) else { return live };
+        let natural = if self.exact_focus_target.is_some() { 1.0 } else { c.natural_gate };
+        // live = G + (1-G)P. Only revoke G*N, never the positive increment.
+        clamp01(live + natural * c.weight)
     }
 }
 
@@ -1085,7 +1127,7 @@ fn gated_field_resonance(curve: &Curve, input: &NativeInput, support: f64,
     let calibration = &input.calibration;
     let mixing = if calibration.differentia_vector.len() == input.query.vector.len()
         && !calibration.differentia_vector.is_empty() && genus.missing_parent.is_none() {
-        0.5 * clamp01(calibration.differentia_confidence)
+        input.config.differentia_mixing_cap * clamp01(calibration.differentia_confidence)
     } else { 0.0 };
     let query = if mixing > 0.0 {
         (1.0 - mixing) * raw_query + mixing
@@ -1096,7 +1138,8 @@ fn gated_field_resonance(curve: &Curve, input: &NativeInput, support: f64,
             + transfer * clamp01(curve.transfer_score)) / total)
     } else { query };
     let lambda = clamp01(total / (positive(input.config.pure_query_weight) + total).max(1e-12));
-    let gain = ((lambda * positive(field - query)).min(0.03) * clamp01(support))
+    let gain = ((lambda * positive(field - query)).min(input.config.field_resonance_cap)
+        * clamp01(support))
         .min(1.0 - query);
     (query + gain, field, gain)
 }
@@ -1661,6 +1704,22 @@ struct ScoredWork {
     ranking_score: f64,
 }
 
+impl ScoredWork {
+    fn settle_budget(&mut self, gate: f64, cap: f64, proxy: f64) -> (f64, f64) {
+        let remaining = positive(cap - self.path_bonus);
+        let requested = self.v2_bonus * gate;
+        let previous = requested.min(remaining);
+        self.gated_bonus = wormhole::merge_graph_budget(previous, proxy, cap, remaining);
+        self.final_score = clamp01(self.pure_score + self.path_bonus + self.gated_bonus + self.anchor_bonus);
+        self.ranking_score = self.final_score;
+        (requested, previous)
+    }
+
+    fn score_clip(&self) -> f64 {
+        positive(self.pure_score + self.path_bonus + self.gated_bonus + self.anchor_bonus - self.final_score)
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct QueryMorphology {
@@ -2041,10 +2100,7 @@ fn assign_v3_scores(
             item.role = "thematic_neighbor".to_string();
         }
 
-        item.gated_bonus = (item.v2_bonus * graph_gate)
-            .min(positive(config.topology_bonus_cap - item.path_bonus));
-        item.final_score = clamp01(item.pure_score + item.path_bonus + item.gated_bonus);
-        item.ranking_score = item.final_score;
+        item.settle_budget(graph_gate, config.topology_bonus_cap, 0.0);
     }
 }
 
@@ -2105,6 +2161,10 @@ struct NativeDiagnostics {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct NativeOutput {
+    fix_generation: u32,
+    fix_candidate_id: Option<String>,
+    #[serde(skip_serializing_if="Vec::is_empty")]
+    probes: Vec<Vec<NativeResultItem>>,
     schema: String,
     algorithm_version: String,
     artifact_sig: String,
@@ -2127,6 +2187,9 @@ pub(crate) fn run_native(
     let total_started = Instant::now();
     let mut input: NativeInput = serde_json::from_str(input_json)
         .map_err(|error| format!("invalid RiverMemo native input JSON: {}", error))?;
+    input.config.differentia_mixing_cap = clamp01(input.config.differentia_mixing_cap);
+    input.config.field_resonance_cap = clamp01(input.config.field_resonance_cap);
+    if input.probes.len() > 8 { return Err("RF_PROBE_LIMIT".into()); }
     if let Some(handle) = input.observation_handle.as_deref() {
         let cached = runtime.get_query_observation(handle, artifact_sig)?;
         input.calibration = cached.calibration.clone();
@@ -2328,7 +2391,13 @@ pub(crate) fn run_native(
         .filter(|edge| edge.wormhole).map(|edge| edge.target_id));
     let query_stats = ensure_tag_vectors_loaded(
         connection, &mut tag_vectors, &requested_tag_ids, dimension)?;
-    let query_tag_sql_batches = query_stats.sql_batches;
+    // Keep witness endpoints separate: a patch must never supply a missing
+    // parent vector or add a route, seed, anchor or candidate.
+    let ids = std::iter::once(&input.fix).chain(&input.probes)
+        .flat_map(|fix| fix.edges.iter().flat_map(|&(a,b,_)| [a,b])).collect::<Vec<_>>();
+    let mut endpoints = TagVectorPool::new();
+    let fix_stats = ensure_tag_vectors_loaded(connection, &mut endpoints, &ids, dimension)?;
+    let query_tag_sql_batches = query_stats.sql_batches + fix_stats.sql_batches;
     let query_and_seed_tag_vectors = tag_vectors;
     let chart = route_omega::prepare(&input, &query_and_seed_tag_vectors, &artifact);
     let load_ms = load_started.elapsed().as_secs_f64() * 1000.0;
@@ -2374,215 +2443,252 @@ pub(crate) fn run_native(
     let path_gate = if omega.omega > 0.0 {
         omega.omega.powf(input.config.omega_gamma.max(0.0))
     } else { 0.0 };
-    let mut work: Vec<ScoredWork> = curves
-        .into_par_iter()
-        .zip(anchor_results.into_par_iter())
-        .map(|(curve, anchor)| {
-            let geometry = evaluate_path(&curve, &workspace, &artifact, &input.config);
-            let topology = evaluate_topology(
-                &curve, &input, &artifact, &query_and_seed_tag_vectors, &cosines,
-            );
-            let visible = true; // 越权候选已在进入候选池前删除。
-            let mut observables =
-                evaluate_observables(&curve, &geometry, &input, &workspace, visible, &cosines,
-                    &query_and_seed_tag_vectors);
-            if observables.genus.limiting.is_some() && !focus_targets.is_empty() {
-                observables.genus.exact_focus_target = curve.tags.iter()
-                    .find(|tag| focus_targets.contains(&tag.id)).map(|tag| tag.id);
-            }
-            let measured = chart.vector.as_ref().map_or(curve.query_score, |q| cosine(q, &curve.chunk_vector));
-            let (semantic_base, field_score, field_resonance_bonus) =
-                gated_field_resonance(&curve, &input, observables.field_support, &observables.genus, measured);
-            let topology_raw = clamp01(
-                0.625 * geometry.path_quality
-                    + 0.375
-                        * clamp01(
-                            0.35 * observables.local_coverage
-                                + 0.25 * observables.transfer_coverage
-                                + 0.25 * clamp01(observables.local_potential)
-                                + 0.15 * clamp01(observables.transfer_potential),
-                        ),
-            );
-            let path_reliability =
-                clamp01(geometry.path_quality / input.config.topology_path_saturation.max(1e-6));
-            let topology_reliability = (path_reliability * observables.query_chunk_score).sqrt();
-            let topology_bonus =
-                input.config.topology_bonus_cap * topology_raw * topology_reliability;
-            let pure_score = semantic_base;
-            let path_bonus = topology_bonus.min(input.config.topology_bonus_cap) * path_gate;
-            let atomic_score = 0.75 * topology.node_graph_score + 0.25 * topology.edge_graph_score;
-            let propositional_score =
-                0.25 * topology.node_graph_score + 0.75 * topology.edge_graph_score;
-            let narrative_score =
-                0.15 * topology.node_graph_score + 0.85 * topology.edge_graph_score;
-            let graph_score = clamp01(
-                morphology.atomic_weight * atomic_score
-                    + morphology.propositional_weight * propositional_score
-                    + morphology.narrative_weight * narrative_score,
-            );
-            ScoredWork {
-                curve,
-                geometry,
-                topology,
-                direct_evidence: observables.semantic_boundary_score.max(observables.direct),
-                observables,
-                pure_score,
-                field_score,
-                field_resonance_bonus,
-                graph_score,
-                role: String::new(),
-                anchor,
-                v2_bonus: 0.0,
-                gated_bonus: 0.0,
-                path_bonus,
-                anchor_bonus: 0.0,
-                final_score: 0.0,
-                ranking_score: 0.0,
-            }
-        })
-        .collect();
-
+    // Freeze the observation, route, union order, vectors and graph for all
+    // arms. Only the genus evidence and its downstream settlement may differ.
     let mode = morphology.dominant_mode.as_str();
-    assign_v3_scores(&mut work, mode, &omega, &input.config);
-    work.sort_by(|left, right| {
-        right
-            .final_score
-            .partial_cmp(&left.final_score)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| {
-                right
-                    .curve
-                    .union_score
-                    .partial_cmp(&left.curve.union_score)
-                    .unwrap_or(Ordering::Equal)
+    let score_pool = |curves: Vec<Curve>, anchor_results: Vec<AnchorOutput>, fix: &crate::riverfix::WitnessIndex| {
+        let mut work: Vec<ScoredWork> = curves
+            .into_par_iter()
+            .zip(anchor_results.into_par_iter())
+            .map(|(curve, anchor)| {
+                let geometry = evaluate_path(&curve, &workspace, &artifact, &input.config);
+                let topology = evaluate_topology(
+                    &curve, &input, &artifact, &query_and_seed_tag_vectors, &cosines,
+                );
+                let visible = true; // 越权候选已在进入候选池前删除。
+                let mut observables =
+                    evaluate_observables(&curve, &geometry, &input, &workspace, visible, &cosines,
+                        &query_and_seed_tag_vectors);
+                if !fix.is_empty() && observables.genus.limiting.is_some() {
+                    observables.genus.capture_counter(fix, &curve.tags, input.calibration.exact_focus_id);
+                    let mut combined = GenusEvidence::default().limiting;
+                    for &id in &input.calibration.superseded_ids {
+                        let Some(mut p) = genus_for_parents(&curve,&input,&query_and_seed_tag_vectors,&cosines,&[id]).limiting else { continue };
+                        let parent = &query_and_seed_tag_vectors[&id];
+                        if let Some(e)=fix.best(curve.tags.iter().map(|tag|tag.id),p.3,|t,v|if id==t {1.0} else {cosine(parent,v)}) {
+                            p.3=e.affinity;
+                            observables.genus.fix.push((id,e));
+                        }
+                        combined=Some(match combined {Some(old) if old.3<=p.3=>old,_=>p});
+                    }
+                    observables.genus.limiting=combined;
+                }
+                if observables.genus.limiting.is_some() && !focus_targets.is_empty() {
+                    observables.genus.exact_focus_target = curve.tags.iter()
+                        .find(|tag| focus_targets.contains(&tag.id)).map(|tag| tag.id);
+                }
+                let measured = chart.vector.as_ref().map_or(curve.query_score, |q| cosine(q, &curve.chunk_vector));
+                let (semantic_base, field_score, field_resonance_bonus) =
+                    gated_field_resonance(&curve, &input, observables.field_support, &observables.genus, measured);
+                let topology_raw = clamp01(
+                    0.625 * geometry.path_quality
+                        + 0.375
+                            * clamp01(
+                                0.35 * observables.local_coverage
+                                    + 0.25 * observables.transfer_coverage
+                                    + 0.25 * clamp01(observables.local_potential)
+                                    + 0.15 * clamp01(observables.transfer_potential),
+                            ),
+                );
+                let path_reliability =
+                    clamp01(geometry.path_quality / input.config.topology_path_saturation.max(1e-6));
+                let topology_reliability = (path_reliability * observables.query_chunk_score).sqrt();
+                let topology_bonus =
+                    input.config.topology_bonus_cap * topology_raw * topology_reliability;
+                let pure_score = semantic_base;
+                let path_bonus = topology_bonus.min(input.config.topology_bonus_cap) * path_gate;
+                let atomic_score = 0.75 * topology.node_graph_score + 0.25 * topology.edge_graph_score;
+                let propositional_score =
+                    0.25 * topology.node_graph_score + 0.75 * topology.edge_graph_score;
+                let narrative_score =
+                    0.15 * topology.node_graph_score + 0.85 * topology.edge_graph_score;
+                let graph_score = clamp01(
+                    morphology.atomic_weight * atomic_score
+                        + morphology.propositional_weight * propositional_score
+                        + morphology.narrative_weight * narrative_score,
+                );
+                ScoredWork {
+                    curve,
+                    geometry,
+                    topology,
+                    direct_evidence: observables.semantic_boundary_score.max(observables.direct),
+                    observables,
+                    pure_score,
+                    field_score,
+                    field_resonance_bonus,
+                    graph_score,
+                    role: String::new(),
+                    anchor,
+                    v2_bonus: 0.0,
+                    gated_bonus: 0.0,
+                    path_bonus,
+                    anchor_bonus: 0.0,
+                    final_score: 0.0,
+                    ranking_score: 0.0,
+                }
             })
-            .then_with(|| left.curve.union_rank.cmp(&right.curve.union_rank))
-    });
-    let wormhole_traces = wormhole::apply_ordinary_proxy(&mut work, &input, &omega, &artifact);
-    // Stable sort retains the complete baseline comparator for equal fusion scores.
-    work.sort_by(|a, b| b.ranking_score.total_cmp(&a.ranking_score));
-    let ranked_count = work.len();
+            .collect();
 
-    let results: Vec<NativeResultItem> = work
-        .into_iter()
-        .take(input.top_k.max(1))
-        .enumerate()
-        .map(|(index, item)| {
-            // Same set as before, listed in curve order instead of hash order.
-            let mut seen_names = HashSet::new();
-            let matched_tags: Vec<String> = item
-                .curve
-                .tags
-                .iter()
-                .filter(|tag| seen_names.insert(tag.name.as_str()))
-                .map(|tag| tag.name.clone())
-                .collect();
-            let core_tags_matched = matched_tags
-                .iter()
-                .filter(|name| core_tag_names.contains(&name.to_lowercase()))
-                .cloned()
-                .collect();
-            let topology_v3 = if input.include_trace {
-                let measured = chart.vector.as_ref().map_or(item.curve.query_score, |q| cosine(q, &item.curve.chunk_vector));
-                Some(serde_json::json!({
-                    "mode": "conservative_candidate_self_topology_v2.2",
-                    "branchNodeCoverage": clamp01(item.topology.matched_node_coverage / 0.35),
-                    "branchEdgeCoverage": clamp01(item.topology.matched_edge_coverage / 0.20),
-                    "branchCoverage": branch_coverage(&item.topology, mode),
-                    "branchConfidence": branch_confidence(&item.topology, mode),
-                    "strongestNodeMatchQuality": item.topology.strongest_node_match_quality,
-                    "precisionGrounding": precision_grounding(&item.topology),
-                    "fieldSupport": item.observables.field_support,
-                    "fieldResonanceBeforeSupport": gated_field_resonance(&item.curve, &input, 1.0, &item.observables.genus, measured).2,
-                    "queryScore": clamp01(item.curve.query_score),
-
-                    "fieldScore": item.field_score,
-                    "fieldResonanceBonus": item.field_resonance_bonus,
-                    "directEvidence": item.direct_evidence,
-                    "omega": omega.omega,
-                    "regime": omega.regime,
-                    "omegaEdge": omega.omega_edge,
-                    "omegaEmerge": omega.omega_emerge,
-                    "omegaFlow": omega.omega_flow,
-                    "omegaGamma": input.config.omega_gamma,
-                    "graphGate": omega.omega.powf(input.config.omega_gamma.max(0.0)),
-                    "v2Bonus": item.v2_bonus,
-                    "gatedV2Bonus": item.gated_bonus,
-                    "anchorScore": item.anchor.score,
-                    "anchorReliability": item.anchor.reliability,
-                    "anchorStrength": item.anchor.strength,
-                    "implicitOnlyAnchor": item.anchor.implicit_only,
-                    "explicitExactContacts": item.anchor.explicit_exact_contacts,
-                    "explicitSemanticContacts": item.anchor.explicit_semantic_contacts,
-                    "hasExplicitFocus": item.anchor.has_explicit_focus,
-                    "anchorBonus": item.anchor_bonus,
-                    "contactedSeeds": item.anchor.contacted_seeds,
-                    "exactContacts": item.anchor.exact_contacts,
-                    "semanticContacts": item.anchor.semantic_contacts,
-                    "meanClosure": item.anchor.mean_closure,
-                    "role": item.role,
-                    "pureScore": item.pure_score,
-                    "pathBonus": item.path_bonus,
-                    "graphBonus": item.gated_bonus,
-                    "requestedGraphBonus": item.v2_bonus * omega.omega.powf(input.config.omega_gamma.max(0.0)),
-                    "finalScore": item.final_score,
-                    "nativeBackend": "rust-rayon"
-                })).map(|mut trace| {
-                    trace["transportedQueryScore"] = Value::from(clamp01(measured));
-                    let genus = &item.observables.genus;
-                    trace["genusGate"] = serde_json::json!(genus.limiting.map(|_| genus.gate()));
-                    trace["genusGateBeforeFocus"] = serde_json::json!(genus.limiting.map(|_| genus.base_gate()));
-                    trace["genusExactFocusTargetId"] = serde_json::json!(genus.exact_focus_target);
-                    trace["genusMissingParentId"] = serde_json::json!(genus.missing_parent);
-                    trace["genusEvidence"] = serde_json::json!(genus.limiting.map(|(id, body, best, affinity)| {
-                        serde_json::json!({"parentId": id, "bodyCosine": body, "affinity": affinity,
-                            "bestTagId": best.map(|(i,_)| item.curve.tags[i].id),
-                            "bestTagName": best.map(|(i,_)| item.curve.tags[i].name.as_str()),
-                            "bestTagCosine": best.map(|(_,s)| s)})
-                    }));
-                    trace["differentiaScore"] = if input.calibration.differentia_vector.is_empty() {
-                        Value::Null
-                    } else {
-                        serde_json::json!(cosine(&input.calibration.differentia_vector, &item.curve.chunk_vector))
-                    };
-                    trace["wormholeUnified"] = wormhole_traces
-                        .get(&item.curve.id).cloned().unwrap_or(Value::Null);
-                    trace
+        assign_v3_scores(&mut work, mode, &omega, &input.config);
+        work.sort_by(|left, right| {
+            right
+                .final_score
+                .partial_cmp(&left.final_score)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| {
+                    right
+                        .curve
+                        .union_score
+                        .partial_cmp(&left.curve.union_score)
+                        .unwrap_or(Ordering::Equal)
                 })
-            } else {
-                None
-            };
-            NativeResultItem {
-                id: item.curve.id,
-                chunk_id: item.curve.id,
-                rank: index + 1,
-                score: item.final_score,
-                base_score: item.pure_score,
-                field_score: item.field_score,
-                field_resonance_bonus: item.field_resonance_bonus,
-                topology_bonus: item.path_bonus + item.gated_bonus,
-                anchor_bonus: item.anchor_bonus,
-                path_bonus: item.path_bonus,
-                graph_bonus: item.gated_bonus,
-                score_clipping: positive(item.pure_score + item.path_bonus + item.gated_bonus
-                    + item.anchor_bonus - item.final_score),
-                role: item.role,
-                omega: omega.omega,
-                river_regime: omega.regime.clone(),
-                matched_tags,
-                core_tags_matched,
-                candidate_sources: item.curve.sources,
-                original_score: original_score_by_id
-                    .get(&item.curve.id)
-                    .copied()
-                    .unwrap_or(0.0),
-                topology_v3,
-                relative_topology: input.include_trace.then_some(item.topology),
-                geometry: input.include_trace.then_some(item.geometry),
-                observables: input.include_trace.then_some(item.observables),
-            }
-        })
-        .collect();
+                .then_with(|| left.curve.union_rank.cmp(&right.curve.union_rank))
+        });
+        let wormhole_traces = wormhole::apply_ordinary_proxy(&mut work, &input, &omega, &artifact);
+        // Stable sort retains the complete baseline comparator for equal fusion scores.
+        work.sort_by(|a, b| b.ranking_score.total_cmp(&a.ranking_score));
+        let ranked_count = work.len();
+
+        let results: Vec<NativeResultItem> = work
+            .into_iter()
+            .take(input.top_k.max(1))
+            .enumerate()
+            .map(|(index, item)| {
+                // Same set as before, listed in curve order instead of hash order.
+                let mut seen_names = HashSet::new();
+                let matched_tags: Vec<String> = item
+                    .curve
+                    .tags
+                    .iter()
+                    .filter(|tag| seen_names.insert(tag.name.as_str()))
+                    .map(|tag| tag.name.clone())
+                    .collect();
+                let core_tags_matched = matched_tags
+                    .iter()
+                    .filter(|name| core_tag_names.contains(&name.to_lowercase()))
+                    .cloned()
+                    .collect();
+                let topology_v3 = if input.include_trace {
+                    let measured = chart.vector.as_ref().map_or(item.curve.query_score, |q| cosine(q, &item.curve.chunk_vector));
+                    Some(serde_json::json!({
+                        "mode": "conservative_candidate_self_topology_v2.2",
+                        "branchNodeCoverage": clamp01(item.topology.matched_node_coverage / 0.35),
+                        "branchEdgeCoverage": clamp01(item.topology.matched_edge_coverage / 0.20),
+                        "branchCoverage": branch_coverage(&item.topology, mode),
+                        "branchConfidence": branch_confidence(&item.topology, mode),
+                        "strongestNodeMatchQuality": item.topology.strongest_node_match_quality,
+                        "precisionGrounding": precision_grounding(&item.topology),
+                        "fieldSupport": item.observables.field_support,
+                        "fieldResonanceBeforeSupport": gated_field_resonance(&item.curve, &input, 1.0, &item.observables.genus, measured).2,
+                        "queryScore": clamp01(item.curve.query_score),
+
+                        "fieldScore": item.field_score,
+                        "fieldResonanceBonus": item.field_resonance_bonus,
+                        "directEvidence": item.direct_evidence,
+                        "omega": omega.omega,
+                        "regime": omega.regime,
+                        "omegaEdge": omega.omega_edge,
+                        "omegaEmerge": omega.omega_emerge,
+                        "omegaFlow": omega.omega_flow,
+                        "omegaGamma": input.config.omega_gamma,
+                        "graphGate": omega.omega.powf(input.config.omega_gamma.max(0.0)),
+                        "v2Bonus": item.v2_bonus,
+                        "gatedV2Bonus": item.gated_bonus,
+                        "anchorScore": item.anchor.score,
+                        "anchorReliability": item.anchor.reliability,
+                        "anchorStrength": item.anchor.strength,
+                        "implicitOnlyAnchor": item.anchor.implicit_only,
+                        "explicitExactContacts": item.anchor.explicit_exact_contacts,
+                        "explicitSemanticContacts": item.anchor.explicit_semantic_contacts,
+                        "hasExplicitFocus": item.anchor.has_explicit_focus,
+                        "anchorBonus": item.anchor_bonus,
+                        "contactedSeeds": item.anchor.contacted_seeds,
+                        "exactContacts": item.anchor.exact_contacts,
+                        "semanticContacts": item.anchor.semantic_contacts,
+                        "meanClosure": item.anchor.mean_closure,
+                        "role": item.role,
+                        "pureScore": item.pure_score,
+                        "pathBonus": item.path_bonus,
+                        "graphBonus": item.gated_bonus,
+                        "requestedGraphBonus": item.v2_bonus * omega.omega.powf(input.config.omega_gamma.max(0.0)),
+                        "finalScore": item.final_score,
+                        "nativeBackend": "rust-rayon"
+                    })).map(|mut trace| {
+                        trace["transportedQueryScore"] = Value::from(clamp01(measured));
+                        let genus = &item.observables.genus;
+                        if genus.limiting.is_some() {
+                            let axes: Vec<_> = input.calibration.superseded_ids.iter().filter_map(|&id| {
+                                let raw = genus_for_parents(&item.curve,&input,&query_and_seed_tag_vectors,&cosines,&[id]).limiting?.3;
+                                let live = genus.fix.iter().find(|(p,_)| *p==id).map_or(raw, |(_,e)| e.affinity);
+                                Some((id,raw,live))
+                            }).collect();
+                            trace["linkAxes"] = serde_json::json!(axes);
+                            trace["linkTagIds"] = serde_json::json!(item.curve.tags.iter().map(|t|t.id).collect::<Vec<_>>());
+                        }
+                        trace["genusGate"] = serde_json::json!(genus.limiting.map(|_| genus.gate()));
+                        trace["genusGateBeforeFocus"] = serde_json::json!(genus.limiting.map(|_| genus.base_gate()));
+                        if let Some(c) = genus.counter {
+                            trace["fixCounter"] = serde_json::json!(c);
+                            trace["genusGateBeforeCounter"] = serde_json::json!(genus.before_counter());
+                        }
+                        trace["genusExactFocusTargetId"] = serde_json::json!(genus.exact_focus_target);
+                        trace["genusMissingParentId"] = serde_json::json!(genus.missing_parent);
+                        if !genus.fix.is_empty() {trace["fixWitnesses"]=serde_json::json!(genus.fix);}
+                        trace["genusEvidence"] = serde_json::json!(genus.limiting.map(|(id, body, best, affinity)| {
+                            serde_json::json!({"parentId": id, "bodyCosine": body, "affinity": affinity,
+                                "bestTagId": best.map(|(i,_)| item.curve.tags[i].id),
+                                "bestTagName": best.map(|(i,_)| item.curve.tags[i].name.as_str()),
+                                "bestTagCosine": best.map(|(_,s)| s)})
+                        }));
+                        trace["differentiaScore"] = if input.calibration.differentia_vector.is_empty() {
+                            Value::Null
+                        } else {
+                            serde_json::json!(cosine(&input.calibration.differentia_vector, &item.curve.chunk_vector))
+                        };
+                        trace["wormholeUnified"] = wormhole_traces
+                            .get(&item.curve.id).cloned().unwrap_or(Value::Null);
+                        trace
+                    })
+                } else {
+                    None
+                };
+                NativeResultItem {
+                    id: item.curve.id,
+                    chunk_id: item.curve.id,
+                    rank: index + 1,
+                    score: item.final_score,
+                    base_score: item.pure_score,
+                    field_score: item.field_score,
+                    field_resonance_bonus: item.field_resonance_bonus,
+                    topology_bonus: item.path_bonus + item.gated_bonus,
+                    anchor_bonus: item.anchor_bonus,
+                    path_bonus: item.path_bonus,
+                    graph_bonus: item.gated_bonus,
+                    score_clipping: item.score_clip(),
+                    role: item.role,
+                    omega: omega.omega,
+                    river_regime: omega.regime.clone(),
+                    matched_tags,
+                    core_tags_matched,
+                    candidate_sources: item.curve.sources,
+                    original_score: original_score_by_id
+                        .get(&item.curve.id)
+                        .copied()
+                        .unwrap_or(0.0),
+                    topology_v3,
+                    relative_topology: input.include_trace.then_some(item.topology),
+                    geometry: input.include_trace.then_some(item.geometry),
+                    observables: input.include_trace.then_some(item.observables),
+                }
+            })
+            .collect();
+        (ranked_count, results)
+    };
+    let mut probes = Vec::new();
+    for snapshot in &input.probes {
+        probes.push(score_pool(curves.clone(), anchor_results.clone(), &snapshot.compile(&endpoints)?).1);
+    }
+    let (ranked_count, results) = score_pool(curves, anchor_results, &input.fix.compile(&endpoints)?);
     let compute_ms = compute_started.elapsed().as_secs_f64() * 1000.0;
 
     let retired_controls = [
@@ -2592,6 +2698,9 @@ pub(crate) fn run_native(
         "reliabilitySeedSaturation", "anchorBonusCap", "anchorActivationFloor", "anchorSaturation",
     ];
     let mut output = NativeOutput {
+        fix_generation: input.fix.generation,
+        fix_candidate_id: input.fix.id.clone(),
+        probes,
         schema: RESULT_SCHEMA.to_string(),
         algorithm_version: ALGORITHM_VERSION.to_string(),
         artifact_sig: artifact_sig.to_string(),
@@ -2628,16 +2737,21 @@ pub(crate) fn run_native(
             "wormholeEligibleRoutes": chart.routes.len(),
             "wormholeAcceptedRoutes": usize::from(chart.selected.is_some()),
             "selectedChartSourceTargetOmegaAngle": chart.selected,
+            "selectedChartParticipation": chart.amplitude,
+            "selectedChartDeflectionRad": chart.selected.zip(chart.amplitude)
+                .map(|((_,_,_,theta),h)| chart_rotation::deflection(theta,h)),
+            "positiveZeroHopIds": input.include_trace.then(|| input.query_state.river_nodes.iter()
+                .filter(|n| n.hop==0 && n.energy>0.0).map(|n| n.id).collect::<Vec<_>>()),
             "wormholeScoring": "common-query-rotation; no-special-bonus; rankingScore=finalScore",
             "queryCalibration": {
                 "supersededIds": input.calibration.superseded_ids,
                 "differentiaConfidence": input.calibration.differentia_confidence,
                 "explainedRatio": input.calibration.explained_ratio,
-                "differentiaMixingCap": 0.5
+                "differentiaMixingCap": input.config.differentia_mixing_cap
             },
             "wormholeWeightReference": "positive observed non-return flow to first-hop targets of same explicit source",
             "baselineAlgorithm": "rivermemo.conservative-topology-v2.2",
-            "fieldResonanceCap": 0.03,
+            "fieldResonanceCap": input.config.field_resonance_cap,
             "fieldSupportPotentialSaturation": 0.02,
             "fieldSupportCoverageSaturation": 0.5,
             "fieldSupportTailCap": 0.1,
@@ -2710,4 +2824,146 @@ pub(crate) fn rerank_with_runtime(
         artifact_sig,
         input_json,
     })
+}
+
+#[cfg(test)]
+mod v6_contract {
+    use super::*;
+    fn curve(tags: Vec<TagData>) -> Curve {
+        Curve {
+            id: 1, file_id: 1, tags, chunk_vector: Arc::from(vec![1.0, 0.0]),
+            query_score: 0.7, denoised_score: 0.7, local_score: 0.7,
+            transfer_score: 0.7, bm25_score: 0.0, time_score: 0.0,
+            anchor_score: 0.0, union_score: 0.0, union_rank: 1, sources: vec![],
+        }
+    }
+    fn tag(id: i64, vector: Vec<f32>) -> TagData {
+        TagData { id, name: format!("t{id}"), position: id, vector: Arc::from(vector), chunk_cosine: 0.81 }
+    }
+    // Compare live gate settlement to the analytical single-axis reference.
+    mod signed_link_lab {
+        use super::*;
+
+        fn evidence(a: f64, hop: bool) -> GenusEvidence {
+            GenusEvidence { limiting: Some((1, 0.0, None, a)),
+                exact_focus_target: hop.then_some(2), ..Default::default() }
+        }
+
+        // Both signs spend a fraction of the available gate interval. Positive
+        // authority is inferred from the legacy witness, NOT from raw w.
+        fn settle(base: f64, positive: f64, negative: f64, independent: f64) -> f64 {
+            independent.max(base + (1.0 - base) * positive - base * negative)
+        }
+
+        #[test]
+        fn legacy_positive_and_signed_bounds() {
+            for i in 0..=100 {
+                let a = i as f64 / 100.0;
+                let g = evidence(a, false).gate();
+                for c in [0.45, 0.6, 0.8, 1.0] {
+                    for w in [0.0, 0.25, 1.0, 1.5, 2.0] {
+                        let mut idx = crate::riverfix::WitnessIndex::default();
+                        idx.insert(1, 2, w, vec![1.0], 1).unwrap();
+                        let live = idx.best([1].into_iter(), a, |_, _| c).map_or(a, |e| e.affinity);
+                        let expected = evidence(live, false).gate();
+                        let pos = if g < 1.0 { (expected - g) / (1.0 - g) } else { 0.0 };
+                        assert!((0.0..=1.0).contains(&pos));
+                        assert!((settle(g, pos, 0.0, 0.0) - expected).abs() < 1e-12);
+                        let mut prev = expected;
+                        for n in [0.0, 0.25, 0.5, 1.0] {
+                            let value = settle(g, pos, n, 0.0);
+                            assert!(value >= -1e-12 && value <= prev + 1e-12);
+                            prev = value;
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn signed_exact_scope_and_positive_increment() {
+            let mut idx = crate::riverfix::WitnessIndex::default();
+            for (s,w) in [(7,-0.25),(8,-1.0),(6,-1.0)] { idx.insert(s,9,w,vec![1.0],1).unwrap(); }
+            for (ids,focus,expected) in [(vec![7],None,1.0),(vec![7],Some(10),1.0),
+                (vec![7,9],Some(9),1.0),(vec![7,7],Some(9),0.75),(vec![8,6,7],Some(9),0.0)] {
+                let mut e = evidence(0.61,false);
+                let tags: Vec<_> = ids.into_iter().map(|id| tag(id,vec![1.0,0.0])).collect();
+                e.capture_counter(&idx,&tags,focus);
+                e.exact_focus_target = Some(7);
+                assert_eq!(e.gate(),expected);
+                if expected == 0.0 { assert_eq!(e.counter.unwrap().source_id,6); }
+            }
+            let mut e = evidence(0.61,false);
+            e.capture_counter(&idx,&[tag(8,vec![1.0,0.0])],Some(9));
+            e.limiting.as_mut().unwrap().3 = 0.72;
+            assert!((e.gate()-0.5).abs()<1e-12);
+        }
+
+        #[test]
+        fn huawei_gate_vs_affinity() {
+            let mut input: NativeInput = serde_json::from_value(serde_json::json!({
+                "query":{"vector":[1,0]}, "queryState":{}, "config":{}
+            })).unwrap();
+            input.calibration.differentia_vector = vec![1.0, 0.0];
+            input.calibration.differentia_confidence = 0.5;
+            let candidate = curve(vec![]);
+            let read = |e: &GenusEvidence| gated_field_resonance(&candidate, &input, 0.0, e, 0.5).0;
+            let a = 0.8217206631703646;
+            for hop in [false, true] {
+                let natural = evidence(a, hop);
+                let scaled = evidence(a * 0.75, hop);
+                let g = settle(natural.gate(), 0.0, 0.25, 0.0);
+                let mut idx = crate::riverfix::WitnessIndex::default();
+                idx.insert(7,9,-0.25,vec![1.0],1).unwrap();
+                let mut shadow = evidence(a, hop);
+                shadow.capture_counter(&idx, &[tag(7,vec![1.0,0.0])], Some(9));
+                assert_eq!(shadow.gate(),g);
+                eprintln!("hop={hop} baseline={:.6} affinity={:.6} local={:.6}", read(&natural), read(&scaled), read(&shadow));
+                assert_eq!(read(&natural), 0.625);
+                assert!((read(&shadow) - 0.5625).abs() < 1e-12);
+                if hop { assert_eq!(read(&scaled), read(&natural)); }
+                else { assert!(read(&scaled) < read(&shadow)); }
+                assert_eq!(settle(natural.gate(), 0.0, 0.25, 1.0), 1.0);
+            }
+        }
+    }
+    #[test]
+    fn differentia_mixing_cap_controls_query_blend() {
+        for (config, expected) in [
+            (serde_json::json!({}), 0.625),
+            (serde_json::json!({"differentiaMixingCap": 0.0}), 0.5),
+            (serde_json::json!({"differentiaMixingCap": 1.0}), 0.75),
+        ] {
+            let mut input: NativeInput = serde_json::from_value(serde_json::json!({
+                "query": {"vector": [1, 0]}, "queryState": {}, "config": config
+            })).unwrap();
+            input.calibration.differentia_vector = vec![1.0, 0.0];
+            input.calibration.differentia_confidence = 0.5;
+            let mut candidate = curve(vec![]);
+            candidate.query_score = 0.5;
+            assert_eq!(field_resonance(&candidate, &input, 0.0).0, expected);
+        }
+    }
+
+    #[test]
+    fn field_resonance_cap_is_independent_of_differentia_mixing() {
+        for (config, query, gain) in [
+            (serde_json::json!({}), 0.625, 0.015),
+            (serde_json::json!({"fieldResonanceCap": 0.0}), 0.625, 0.0),
+            (serde_json::json!({"fieldResonanceCap": 0.06}), 0.625, 0.03),
+            (serde_json::json!({"differentiaMixingCap": 0.0}), 0.5, 0.015),
+        ] {
+            let mut input: NativeInput = serde_json::from_value(serde_json::json!({
+                "query": {"vector": [1, 0]}, "queryState": {},
+                "localVector": [1, 0], "config": config
+            })).unwrap();
+            input.calibration.differentia_vector = vec![1.0, 0.0];
+            input.calibration.differentia_confidence = 0.5;
+            let mut candidate = curve(vec![]);
+            candidate.query_score = 0.5;
+            candidate.local_score = 1.0;
+            assert_eq!(field_resonance(&candidate, &input, 0.5), (query + gain, 1.0, gain));
+        }
+    }
+
 }

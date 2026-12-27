@@ -52,7 +52,11 @@ const KBM = ragParams.KnowledgeBaseManager;
 // （五腿零漂移硬判据）——不把 v9.2 rag_params 里旧映射未覆盖的键引入缺省臂。
 const EXTENDED = !!CONFIG_PATH;
 
-const Database = createRequire(import.meta.url)(path.join(VCP_ROOT, 'node_modules', 'better-sqlite3'));
+// Archived Linux native dependencies cannot be loaded by Windows Node.
+const Database = process.platform === 'win32'
+  ? (await import('node:sqlite')).DatabaseSync
+  : createRequire(import.meta.url)(path.join(VCP_ROOT, 'node_modules', 'better-sqlite3'));
+const openSnapshot = file => new Database(file, process.platform === 'win32' ? { readOnly:true } : { readonly:true });
 
 // 数值兜底：配置缺项时用我方 Default 值（与 kernel/src/memo_pipeline.rs:164-195 对齐）
 const num = (v, dflt) => (typeof v === 'number' && Number.isFinite(v) ? v : dflt);
@@ -103,11 +107,9 @@ function pipelineConfig() {
   base.maxEmergentNodes = Math.max(0, Math.floor(num(spike.maxEmergentNodes, 50)));
   base.techTagThreshold = num(KBM.techTagThreshold, 0.08);
   base.normalTagThreshold = num(KBM.normalTagThreshold, 0.015);
-  // 金字塔相似度口径（P2 定罪实验通道）：'legacy' = 1/(1+L2²)（v9.2 行为），
-  // 'cosine' = 上游 2.0 memo_pipeline.rs:648。Rust 侧键名同（serde camelCase，
-  // 取值 legacy|cosine，缺省 legacy）。配置取值 = rag_params 的
-  // KnowledgeBaseManager.riverMemo.similarityMode；不给就显式写 legacy（可审计）。
-  base.similarityMode = rm.similarityMode ?? 'legacy';
+  // V6 measures SQL originals by cosine. The old test driver forced legacy
+  // even when neither production host used it. Keep explicit L2 controls.
+  base.similarityMode = rm.similarityMode ?? 'cosine';
   base.spikeRouting = {
     maxSafeHops: num(spike.maxSafeHops, 4),
     baseMomentum: num(spike.baseMomentum, 2),
@@ -125,8 +127,8 @@ function pipelineConfig() {
     maxOutputNodes: 0,
     maxOutputEdges: 0,
     maxTransitionRecords: 0,
-    // 暗上线闸：2.0 侧无此键（上游恒开），我方缺省 false；要对照就必须显式打开。
-    dynamicWormholes: spike.dynamicWormholes === true,
+    // Match pipelineConfig in both hosts. Keep an explicit false for ablations.
+    dynamicWormholes: spike.dynamicWormholes !== false,
     dynamicWormholeThreshold: num(spike.dynamicWormholeThreshold, 0.2),
     dynamicWormholeSlots: Math.floor(num(spike.dynamicWormholeSlots, 2)),
     dynamicWormholeMaxTargets: Math.floor(num(spike.dynamicWormholeMaxTargets, 4096)),
@@ -157,7 +159,7 @@ const cos = (a, b) => {
   };
   if (!caps.rebuild) die('skipped', 'missing methods: rebuildMemoArtifact');
 
-  const db = new Database(DB_PATH, { readonly: true });
+  const db = openSnapshot(DB_PATH);
   // 过滤 NULL 向量行（待嵌入的遗留 chunk）：KNN 基线与候选集同口径排除
   const chunkRows = db.prepare('SELECT id, vector FROM chunks').all().filter((r) => r.vector);
   const dim = chunkRows.length ? chunkRows[0].vector.byteLength / 4 : 3072;
@@ -228,7 +230,7 @@ const cos = (a, b) => {
   // artifact 行回读（票 07 判据）：payload 里 inboundMassView/anchorGainView/wormholeView/
   // provenanceView 由 HashMap 迭代序决定排列（连 oracle 自己跨进程都不同），比对前规范化排序。
   db.close();
-  const db2 = new Database(DB_PATH, { readonly: true });
+  const db2 = openSnapshot(DB_PATH);
   const row = db2.prepare(
     'SELECT artifact_sig, source_graph_generation, config_hash, database_generation, provenance_generation, node_count, edge_count, payload FROM rivermemo_artifacts WHERE artifact_sig = ?',
   ).get(artifactSig);
@@ -260,6 +262,7 @@ const cos = (a, b) => {
     config: {
       path: RAG_PARAMS_PATH,
       extended: EXTENDED,
+      similarityMode: PIPE_CONFIG.similarityMode ?? null,
       maxProjectionNodes: PIPE_CONFIG.maxProjectionNodes,
       maxFieldProjectionNodes: PIPE_CONFIG.maxFieldProjectionNodes ?? null,
       dynamicWormholes: PIPE_CONFIG.spikeRouting?.dynamicWormholes ?? null,

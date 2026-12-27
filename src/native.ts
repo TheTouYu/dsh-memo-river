@@ -14,6 +14,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { KnowledgeStore } from './store.js'
+import { assertCandidate, digest, pin, pinForRead, revision, workspaceId, type Binding, type Candidate } from './riverfix.js'
 
 /* ────────────── 原生绑定形状（照 rust-vexus-lite/index.d.ts） ────────────── */
 
@@ -82,6 +83,7 @@ export interface NativeKnowledgeRuntime {
 }
 
 export interface NativeVexusModule {
+  parseRiverFix?: (document: string) => string
   VexusIndex: new (dim: number, capacity: number) => NativeVexusIndex
   NativeKnowledgeRuntime?: new (tagIndex: NativeVexusIndex) => NativeKnowledgeRuntime
   VexusWatcher?: unknown
@@ -217,7 +219,12 @@ export function topologyConfig(kbm: Bag): Bag {
   const config: Bag = { warpedChunks: rm.warpedChunks !== false }
   for (const section of ['candidateSuperset', 'pathGeometry', 'relativeTopology', 'riverObservability', 'directAnchor', 'topology']) {
     for (const [key, value] of Object.entries(bag(rm[section]))) {
-      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) continue
+      if (typeof value !== 'number' || !Number.isFinite(value)) continue
+      if (key === 'differentiaMixingCap' || key === 'fieldResonanceCap') {
+        config[key] = Math.max(0, Math.min(1, value))
+        continue
+      }
+      if (value < 0) continue
       const name = ({ epsilon: 'omegaEpsilon', semanticThreshold: 'semanticAnchorThreshold',
         semanticDiscount: 'semanticAnchorDiscount' } as Record<string, string>)[key] ?? key
       if (/K$|^max(?:UnionCandidates|imumRiverEdges)$/.test(name) && !Number.isSafeInteger(value)) continue
@@ -226,6 +233,23 @@ export function topologyConfig(kbm: Bag): Bag {
     }
   }
   return config
+}
+
+/** Readout caps do not invalidate the graph. Preserve the old signature for
+ * configurations without them, including an empty KnowledgeBaseManager. */
+export function graphConfig(kbm: Bag): Bag {
+  const rm = bag(kbm.riverMemo)
+  const graph = { ...rm }
+  for (const key of ['candidateSuperset', 'pathGeometry', 'relativeTopology', 'riverObservability', 'directAnchor', 'topology']) {
+    const section = bag(rm[key])
+    if (!('differentiaMixingCap' in section || 'fieldResonanceCap' in section)) continue
+    const { differentiaMixingCap, fieldResonanceCap, ...rest } = section
+    if (Object.keys(rest).length) graph[key] = rest
+    else delete graph[key]
+  }
+  if (!kbm.riverMemo) return kbm
+  const { riverMemo, ...base } = kbm
+  return Object.keys(graph).length ? { ...kbm, riverMemo: graph } : base
 }
 
 /* ────────────── 引擎 ────────────── */
@@ -518,7 +542,7 @@ export class MemoEngine {
     if (!force && revision != null && revision === this.artifactRevision && this.artifact?.assets.geometry?.ok) {
       return this.artifact
     }
-    const input = JSON.stringify({ modelSig: this.options.modelSig, effectiveConfig: this.kbm })
+    const input = JSON.stringify({ modelSig: this.options.modelSig, effectiveConfig: this.mod?.parseRiverFix ? graphConfig(this.kbm) : this.kbm })
     const t0 = Date.now()
     const build = () => this.withNative(() => ti.rebuildMemoArtifact(dbPath, input))
     const mod = this.mod
@@ -722,6 +746,16 @@ export class MemoEngine {
     return parseJsonObject(raw)
   }
 
+  riverFixContext() {
+    if (!this.artifact || !this.mod?.parseRiverFix) throw Error('RF_KERNEL_REQUIRED')
+    const { store, modelSig, dimension } = this.options
+    const binding: Binding = {
+      workspace: workspaceId(store), modelSig, dimension, artifactSig: this.artifact.artifactSig,
+      revision: this.artifactRevision ?? revision(store), scoring: digest(topologyConfig(this.kbm)),
+    }
+    return { binding, parse: this.mod.parseRiverFix }
+  }
+
   /** ③-b RiverMemo Topology V3 读出（Ω / specificity / rarity 在这条上）。 */
   async rerankTopologyV3(
     queryId: string,
@@ -729,10 +763,17 @@ export class MemoEngine {
     observationHandle: string,
     meta: Record<string, unknown>,
     candidates: Array<{ id: number; score: number }>,
+    trace = false,
+    probes: Candidate[] = [],
   ): Promise<Record<string, unknown>> {
     if (!this.tagIndex || !this.artifact) throw new Error('artifact-not-ready')
     const ti = this.tagIndex
     const activeSig = this.artifact.artifactSig
+    const context = this.mod?.parseRiverFix ? this.riverFixContext() : null
+    if (probes.length && !context) throw Error('RF_KERNEL_REQUIRED')
+    const readRelease = probes.length ? pin : pinForRead
+    const release = context && readRelease(this.options.store, context.binding)
+    for (const candidate of probes) assertCandidate(this.options.store, context!.binding, candidate)
     const raw = await this.gate(() =>
       this.withNative(() =>
         ti.rerankRivermemoTopologyV3(
@@ -743,7 +784,9 @@ export class MemoEngine {
             dimension: this.options.dimension,
             topK: candidates.length,
             config: topologyConfig(this.kbm),
-            includeTrace: false,
+            includeTrace: trace || probes.length > 0,
+            fix: release?.snapshot,
+            probes: probes.length ? probes.map(p => p.snapshot) : undefined,
             // 生产形状见 KnowledgeBaseManager.js:1664：重数据留在 Rust（observationHandle），
             // JS 侧只递空占位场 + 查询几何状态。
             query: { text: queryText, vector: [] },
@@ -767,7 +810,9 @@ export class MemoEngine {
         ),
       ),
     )
-    return parseJsonObject(raw)
+    const out = parseJsonObject(raw)
+    if (release) out.fixState = release.state
+    return out
   }
 
   statsSnapshot(): unknown {

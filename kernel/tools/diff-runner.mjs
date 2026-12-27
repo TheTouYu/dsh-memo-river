@@ -12,11 +12,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { safeRm } from '../../scripts/safe-rm.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
 const DRIVER = path.join(HERE, 'track-driver.mjs');
-const VCP_ROOT = process.env.VCP_ROOT || '/home/h/app/VCPToolBox';
+const VCP_ROOT = process.env.VCP_ROOT || process.env.MEMO_VCP_ROOT || '/home/h/app/VCPToolBox';
 const REPORT_DIR = path.join(HERE, 'diff-report');
 
 const arg = (name, dflt) => {
@@ -35,6 +36,7 @@ const CONFIG = arg('config');
 // 一份副本预迁移，再把这份「已迁移副本」同时喂两轨。
 const CLASSROOM_DB_OVERRIDE = arg('classroom-db');
 const BUCKET_DB_OVERRIDE = arg('bucket-db');
+const BUCKET_ROOT = arg('bucket-root', path.join(os.homedir(), '.dsh/memo-river'));
 const BUCKET_CWDS = (arg('buckets', '/home/h/dsh-plugins/dsh-memo-river,/home/h/dsh-plugins/dsh-preset-composer,/home/h/genshin-ts')).split(',');
 
 // ── 容差（判据口径，勿放宽） ─────────────────────────────────────────────
@@ -62,8 +64,10 @@ async function makeBucketQueries(dbPath, bucketName) {
   // 确定性派生（免嵌入端点）：按 chunk id 均匀取 6 个自身向量 + 2 个混合向量。
   // 混合向量制造非平凡检索面（两个语义场的叠加），比纯自匹配更能压出读出差异。
   const { createRequire } = await import('node:module');
-  const Database = createRequire(import.meta.url)(path.join(VCP_ROOT, 'node_modules', 'better-sqlite3'));
-  const db = new Database(dbPath, { readonly: true });
+  const Database = process.platform === 'win32'
+    ? (await import('node:sqlite')).DatabaseSync
+    : createRequire(import.meta.url)(path.join(VCP_ROOT, 'node_modules', 'better-sqlite3'));
+  const db = new Database(dbPath, process.platform === 'win32' ? { readOnly:true } : { readonly:true });
   const rows = db.prepare('SELECT id, vector FROM chunks ORDER BY id').all().filter((r) => r.vector);
   db.close();
   if (!rows.length) throw new Error(`${bucketName}: 空 chunks`);
@@ -423,7 +427,7 @@ function compareLeg(a, b) {
 
 // ── 腿编排 ─────────────────────────────────────────────────────────────
 async function main() {
-  const runId = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 17);
+  const runId = new Date().toISOString().replace(/[:T]/g, '-');
   const outDir = path.join(REPORT_DIR, runId);
   fs.mkdirSync(outDir, { recursive: true });
   const legs = [];
@@ -437,16 +441,18 @@ async function main() {
       const name = path.basename(cwd);
       if (!LEGS.includes('buckets') && !LEGS.includes(`bucket:${name}`)) continue;
       const hash = crypto.createHash('sha256').update(cwd).digest('hex').slice(0, 16);
-      const db = BUCKET_DB_OVERRIDE || path.join(os.homedir(), '.dsh/memo-river', hash, 'knowledge_base.sqlite');
+      const db = BUCKET_DB_OVERRIDE || path.join(BUCKET_ROOT, hash, 'knowledge_base.sqlite');
       if (!fs.existsSync(db)) { legs.push({ leg: `bucket:${path.basename(cwd)}`, verdict: 'SKIP', note: `桶不存在 ${hash}` }); continue; }
-      sources.push({ leg: `bucket:${path.basename(cwd)}`, db, queries: await makeBucketQueries(db, path.basename(cwd)) });
+      sources.push({ leg: `bucket:${name}`, db, name });
     }
   }
 
   for (const src of sources) {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `diffrun-${src.leg.replace(/[^a-z0-9-]/gi, '')}-`));
     const dbA = freshCopy(src.db, tmp, 'oracle');
-    const dbB = freshCopy(src.db, tmp, 'cand');
+    const dbB = freshCopy(dbA, tmp, 'cand');
+    // Even a read-only SQLite open can create -shm and touch the source bucket.
+    if (src.name) src.queries = await makeBucketQueries(dbA, src.name);
     console.log(`▶ ${src.leg}：oracle 轨…`);
     const trackA = runTrack(ORACLE, dbA, src.queries, tmp, 'oracle');
     // 自校验腿 = oracle vs oracle（对账器零误报证明）；其余腿 = oracle vs 候选
@@ -456,7 +462,7 @@ async function main() {
     const cmp = compareLeg(trackA, trackB);
     legs.push({ leg: src.leg, ...cmp, oracleIdentity: trackA.identity, candidateIdentity: trackB.identity, oracleConfig: trackA.config ?? null, candidateConfig: trackB.config ?? null });
     fs.writeFileSync(path.join(outDir, `${src.leg.replace(/[^a-z0-9-]/gi, '_')}-tracks.json`), JSON.stringify({ oracle: trackA, candidate: trackB }, null, 2));
-    fs.rmSync(tmp, { recursive: true, force: true });
+    safeRm(tmp);
     console.log(`  → ${cmp.verdict}${cmp.meta.queries ? `（${cmp.meta.queries} 查询，分数最大差 ${(cmp.meta.scoreMaxDiff || 0).toExponential(2)}，Ω 最大差 ${(cmp.meta.omegaMaxDiff || 0).toExponential(2)}${cmp.meta.bothAbsent?.length ? `，双侧同缺不可比 ${cmp.meta.bothAbsent.join('/')}` : ''}）` : ''}`);
     const sm = cmp.meta.stages;
     if (sm) console.log(`    阶段: 金字塔 simMax=${sm.pyramid.simMax.toExponential(2)} 序翻=${sm.pyramid.orderFlips} 集合差=${sm.pyramid.membershipFlips}｜融合 maxΔ=${sm.fusion.maxDiff.toExponential(2)} 选集翻=${sm.fusion.selectedFlips}｜enhanced cos=${sm.enhanced.minCos == null ? '-' : sm.enhanced.minCos.toFixed(9)}｜topo 名次翻=${sm.topo.posFlips}/${sm.topo.queries}q 分数maxΔ=${sm.topo.scoreMax.toExponential(2)}｜Ω=${sm.omega.maxDiff.toExponential(2)}`);
@@ -471,7 +477,7 @@ async function main() {
     if (l.issues?.length) parts.push(`首个分歧：${l.issues[0]}`);
     return parts.join('；');
   };
-  const ident = legs.find((l) => l.oracleIdentity || l.candidateIdentity) || {};
+  const ident = legs.find((l) => l.leg !== 'selfcheck' && l.candidateIdentity) ?? legs.find(l=>l.oracleIdentity) ?? {};
   const md = [`# 差分报告 ${runId}`, '', `- oracle: ${ORACLE}`, `- candidate: ${CANDIDATE}`,
     `- 配置面: ${CONFIG || `(缺省) ${path.join(VCP_ROOT, 'rag_params.json')}`}`,
     `- 夹具覆盖: classroom=${CLASSROOM_DB_OVERRIDE || '(缺省)'} bucket=${BUCKET_DB_OVERRIDE || '(缺省)'}`,

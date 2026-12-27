@@ -101,7 +101,7 @@ export interface InjectorDeps {
 }
 
 /** 组装工作区的召回选项。 */
-function recallOptions(config: Config, queryId: string, gateText = '', gateAssistantText = ''): RecallOptions {
+export function recallOptions(config: Config, queryId: string, gateText = '', gateAssistantText = ''): RecallOptions {
   return {
     mode: config.inject.mode,
     hybridEvidence: config.inject.hybridEvidence,

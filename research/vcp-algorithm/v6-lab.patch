@@ -1,0 +1,139 @@
+diff --git a/kernel/src/memo_artifact_builder.rs b/kernel/src/memo_artifact_builder.rs
+index 288836f..9af915e 100644
+--- a/kernel/src/memo_artifact_builder.rs
++++ b/kernel/src/memo_artifact_builder.rs
+@@ -835,6 +835,15 @@ fn build_transport(
+     fact: &HashMap<i64, HashMap<i64, f64>>,
+     anchor_gain: &HashMap<i64, f64>,
+     config: &Value,
++) -> (HashMap<i64, HashMap<i64, f64>>, HashSet<(i64, i64)>) {
++    transport_pair(fact, fact, anchor_gain, config)
++}
++
++fn transport_pair(
++    identity: &HashMap<i64, HashMap<i64, f64>>,
++    fact: &HashMap<i64, HashMap<i64, f64>>,
++    anchor_gain: &HashMap<i64, f64>,
++    config: &Value,
+ ) -> (HashMap<i64, HashMap<i64, f64>>, HashSet<(i64, i64)>) {
+     let v9 = config.get("v9").unwrap_or(&Value::Null);
+     let outbound_mass = number(v9, &["outboundMass"], 0.95).clamp(0.01, 0.999999);
+@@ -860,7 +869,11 @@ fn build_transport(
+         for (target, compatibility) in edges {
+             let evidence = (1.0 + compatibility.max(0.0) * evidence_compression).ln();
+             let residual = anchor_gain.get(target).copied().unwrap_or(1.0);
+-            let wormhole = evidence * residual >= tension_threshold;
++            let eligible = if std::ptr::eq(identity, fact) { Some(evidence) } else {
++                identity.get(source).and_then(|r| r.get(target))
++                    .map(|x| (1.0 + x.max(0.0) * evidence_compression).ln())
++            };
++            let wormhole = eligible.is_some_and(|v| v * residual >= tension_threshold);
+             let conductance = evidence * if wormhole { wormhole_gain } else { 1.0 };
+             if conductance > 0.0 && conductance.is_finite() {
+                 raw_rows
+@@ -1205,12 +1218,29 @@ fn run_build(
+         },
+     };
+     let fact = build_fact_matrix(&rows, &semantic_source, &anchor_gain, &input.effective_config)?;
++    // Isolated experiment: use two deterministic passes over the same frozen rows.
++    let plain = match input.effective_config["orderedCooccurrence"]["semanticGainMode"].as_str() {
++        Some("identityOnly") if semantic_gain_enabled(&input.effective_config) => {
++            let mut config = input.effective_config.clone();
++            config["orderedCooccurrence"]["semanticGainEnabled"] = Value::Bool(false);
++            config["orderedCooccurrence"]["semanticGain"] = Value::Null;
++            Some(build_fact_matrix(&rows, &semantic_source, &anchor_gain, &config)?)
++        },
++        None | Some("legacy") | Some("identityOnly") => None,
++        _ => return Err("Invalid mode".into()),
++    };
+     drop(semantic_source);
+     drop(vectors);
+     drop(pairwise);
+     let load_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+-    let (transport, wormholes) = build_transport(&fact, &anchor_gain, &input.effective_config);
++    let (transport, wormholes) = if let Some(weights) = &plain {
++        transport_pair(&fact, weights, &anchor_gain, &input.effective_config)
++    } else {
++        build_transport(&fact, &anchor_gain, &input.effective_config)
++    };
++    eprintln!("graph split={} gain={} edges={} wormholes={}", plain.is_some(), semantic_gain_enabled(&input.effective_config), transport.values().map(|r| r.len()).sum::<usize>(), wormholes.len());
++    drop(plain);
+     drop(fact);
+     let provenance = build_provenance(&rows, &input.effective_config);
+     drop(rows);
+diff --git a/scripts/bench-tetris.mjs b/scripts/bench-tetris.mjs
+index b638db7..2c96069 100644
+--- a/scripts/bench-tetris.mjs
++++ b/scripts/bench-tetris.mjs
+@@ -34,6 +34,29 @@ process.env.MEMO_CODEX_HOME = join(root, 'codex')
+ process.env.MEMO_NATIVE_KERNEL = 'reimpl'
+ const load = path => import(pathToFileURL(resolve(build, path)).href)
+ const { workspacePaths, estimateTokens } = await load('lib/runtime.js')
++// Run in an isolated build only. The host reads this temporary configuration
++// at engine construction. Never edit the plugin's own rag_params.json.
++const mode = process.env.LAB_GRAPH || 'off'
++const days = Number(process.env.LAB_FLOOR_DAYS ?? 7)
++assert.ok(['off', 'legacy', 'identityOnly'].includes(mode))
++assert.ok([0, 7].includes(days))
++const kbm = mode === 'off' ? {} : {
++  orderedCooccurrence: {semanticGainEnabled: 1, semanticGainMode: mode},
++}
++writeFileSync(join(root, 'rag_params.json'), JSON.stringify({KnowledgeBaseManager: kbm}), {flag:'wx'})
++
++// The benchmark dispatches one query at a time in its own child process.
++const { MemoEngine } = await load('lib/native.js')
++const rank = MemoEngine.prototype.rerankTopologyV3
++let native
++MemoEngine.prototype.rerankTopologyV3 = async function (...args) {
++  const result = await rank.apply(this, args)
++  native = {
++    rotation: result.parameters.selectedChartSourceTargetOmegaAngle,
++    scores: result.results.map(r => [r.id, r.score]),
++  }
++  return result
++}
+ const { CodexRuntime } = await load('codex-adapter/runtime.mjs')
+ const { messageText } = await load('lib/injector.js')
+ const { BLOCK_OPEN, BLOCK_CLOSE } = await load('lib/render.js')
+@@ -48,7 +71,7 @@ for (const name of [file, file + '-wal']) {
+ }
+ for (const [name, bytes] of snapshot) assert.equal(sha(readFileSync(join(source, name))), sha(bytes), 'unstable snapshot')
+ const results = {}
+-const stats = {}
++const stats = {mode, days}
+ const armList = (process.env.ARMS || 'knn,active,codex,dsh').split(',')
+ for (const arm of armList) {
+   const cwd = join(root, arm, 'tetris')
+@@ -79,9 +102,9 @@ for (const arm of armList) {
+   db.close()
+   const runtime = new CodexRuntime({
+     projectBuckets:{}, stateRoot:join(root,arm,'state'),
+-    config:{native:{kernel:'reimpl',vcpRoot:resolve(build)}, maintenance:{enabled:false},
++    config:{native:{kernel:'reimpl',vcpRoot:root}, maintenance:{enabled:false},
+       embed:{apiUrl:'http://127.0.0.1:8091',apiKey:'local',model:'Qwen3-Embedding-0.6B',dimension:1024,fallbackApiUrl:''},
+-      inject:{hybridEvidence:arm !== 'native',k:3,tokenBudget:3500,gate:true,mode:'topology_v3',gateOnCurrentMessage:true,embedTimeoutMs:15000}},
++      inject:{recencyFloorDays:days,hybridEvidence:arm !== 'native',k:3,tokenBudget:3500,gate:true,mode:'topology_v3',gateOnCurrentMessage:true,embedTimeoutMs:15000}},
+   })
+   const ws = runtime.workspace(cwd)
+   if (arm.startsWith('dsh')) {
+@@ -99,6 +122,7 @@ for (const arm of armList) {
+   for (const {query, evidence} of questions) {
+     const id = arm + rows.length
+     last = null
++    native = null
+     const start = performance.now()
+     let text
+     if (arm === 'codex') {
+@@ -131,7 +155,10 @@ for (const arm of armList) {
+       return evidence.map(pattern=>new RegExp(pattern,'iu').test(visible))
+     }
+     const facts = covers(3)
+-    rows.push({ids, facts, first:covers(1).every(Boolean), full:facts.every(Boolean),
++    if (!last.fallbackReason && arm !== 'knn') assert.ok(native?.scores?.length, 'no native scores')
++    const evicted = last.dropped.filter(d => d.reason === 'recency-floor-evicted').map(d => d.id)
++    const pulled = last.selected.filter(d => d.floorPulled).map(d => d.id)
++    rows.push({native, evicted, pulled, signature:last.diagnostics.artifactSig, ids, facts, first:covers(1).every(Boolean), full:facts.every(Boolean),
+       ms, tokens:enc.encode(text,[],[]).length, estimate:estimateTokens(text), omega:last.omega,
+       knn:last.gate.retrievalMaxKnn, suppressed:last.selected.filter(c=>c.rewardSuppressed).length,
+       targetRank:ids.indexOf(274)+1, rawRank:last.candidates.findIndex(c=>c.id===274)+1, fallback:last.fallbackReason,

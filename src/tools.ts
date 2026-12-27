@@ -1050,6 +1050,7 @@ export function installTools(
         const k = typeof args.k === 'number' && args.k > 0 ? args.k : config.inject.k
         const options: RecallOptions = {
           mode: rerank ? mode : 'tagmemo',
+          trace: args.debug === true,
           knnOnly: !rerank,
           hybridEvidence: config.inject.hybridEvidence,
           timeRange: parseTimeRange(typeof args.timeRange === 'string' ? args.timeRange : undefined),

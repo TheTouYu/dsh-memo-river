@@ -5,7 +5,9 @@
 
 | 目录 | 平台 | 来源 |
 |---|---|---|
-| `win32-x64/memo-kernel.win32-x64-unknown.node` | Windows x64 | 2026-12-18 本机 `cargo build --release --offline`（MSVC），含 [上游移植说明](../UPSTREAM.md) 中的 V6.1 改动 |
+| `win32-x64/memo-kernel.win32-x64-unknown.node` | Windows x64 | 2026-12-23 本机 `cargo build --release --locked --offline`（MSVC），含 [V6 构图、诊断和 RiverFix](../UPSTREAM.md) |
+
+本次构建的 SHA-256 为 `8a7f1b5164adc8f4d870e26c845928197bbcfc7d55789d40d70ea47b91ee48cc`。新进程已验证 `parseRiverFix` 和 `runMemoGeometry` 两个导出。
 
 ## 注意
 

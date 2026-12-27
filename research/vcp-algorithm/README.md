@@ -1,5 +1,9 @@
 # vcp-algorithm/ — VCP 浪潮算法学习归档
 
+2026-12-23 补充了 [RiverMemo V6 官网、源码与双端对照实验](RIVERMEMO-V6-2026-12-23.md)，附仅供离线副本复现的 [构图实验补丁](v6-lab.patch)。
+
+[无 LoRA 记忆检索自学习](learn/BV12mSKzMEji/知识提炼.md) 对照作者 12 月 22 日视频、VCPChat 前端与 VCPToolBox 内核，复算第 6871 号记忆块的 Link 试验。
+
 本目录是 **VCPToolBox 作者（B站 UP「红莲の狮子」= lioensky）口述算法体系的学习与上游对照材料**，2026-10-15 由 B站学习线产出。产品文档在 `docs/`；这里是一手材料的留档。
 
 | 路径 | 一句话内容 | 来源 | 日期 |

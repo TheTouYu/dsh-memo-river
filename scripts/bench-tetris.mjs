@@ -79,7 +79,7 @@ for (const arm of armList) {
   db.close()
   const runtime = new CodexRuntime({
     projectBuckets:{}, stateRoot:join(root,arm,'state'),
-    config:{native:{kernel:'reimpl',vcpRoot:resolve(build)}, maintenance:{enabled:false},
+    config:{native:{kernel:'reimpl',vcpRoot:resolve(process.env.MEMO_BENCH_CONFIG_ROOT || build)}, maintenance:{enabled:false},
       embed:{apiUrl:'http://127.0.0.1:8091',apiKey:'local',model:'Qwen3-Embedding-0.6B',dimension:1024,fallbackApiUrl:''},
       inject:{hybridEvidence:arm !== 'native',k:3,tokenBudget:3500,gate:true,mode:'topology_v3',gateOnCurrentMessage:true,embedTimeoutMs:15000}},
   })
@@ -89,7 +89,17 @@ for (const arm of armList) {
     runtime.workspace = () => ws
   }
   const recall = ws.recall.bind(ws)
-  let last
+  let last, native
+  const rerank = ws.engine.rerankTopologyV3.bind(ws.engine)
+  ws.engine.rerankTopologyV3 = async (...args) => {
+    const out = await rerank(...args)
+    const p = out.parameters
+    native = {scores:out.results.map(r=>[r.chunkId,r.baseScore,r.pathBonus,r.graphBonus,r.scoreClipping,r.score]),
+      route:p.selectedChartSourceTargetOmegaAngle, participation:p.selectedChartParticipation,
+      deflection:p.selectedChartDeflectionRad, sig:out.artifactSig, generation:out.fixGeneration,
+      eligible:p.wormholeEligibleRoutes, calibration:p.queryCalibration}
+    return out
+  }
   ws.recall = async (...args) => (last = await recall(...args))
   const call = async (name,args={}) => (await runtime.dispatch('tools/call',{name,arguments:{cwd,sessionId:'check',...args}},'check')).content.map(c=>c.text).join('\n')
   const check = await call('memo_selfcheck')
@@ -99,6 +109,7 @@ for (const arm of armList) {
   for (const {query, evidence} of questions) {
     const id = arm + rows.length
     last = null
+    native = null
     const start = performance.now()
     let text
     if (arm === 'codex') {
@@ -131,7 +142,10 @@ for (const arm of armList) {
       return evidence.map(pattern=>new RegExp(pattern,'iu').test(visible))
     }
     const facts = covers(3)
-    rows.push({ids, facts, first:covers(1).every(Boolean), full:facts.every(Boolean),
+    rows.push({ids, facts, first:covers(1).every(Boolean), full:facts.every(Boolean), native,
+      protected:last.diagnostics.floorProtected,
+      pulled:last.selected.filter(r=>r.floorPulled).map(r=>r.id),
+      evicted:last.dropped.filter(r=>r.reason==='recency-floor-evicted').map(r=>r.id),
       ms, tokens:enc.encode(text,[],[]).length, estimate:estimateTokens(text), omega:last.omega,
       knn:last.gate.retrievalMaxKnn, suppressed:last.selected.filter(c=>c.rewardSuppressed).length,
       targetRank:ids.indexOf(274)+1, rawRank:last.candidates.findIndex(c=>c.id===274)+1, fallback:last.fallbackReason,

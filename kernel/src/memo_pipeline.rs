@@ -758,14 +758,15 @@ fn analyze_pyramid_routed(
         if warped.is_some() { excluded.extend(hits.iter().map(|p| p.0)); }
         let ids: Vec<i64> = hits.iter().map(|(id, _)| *id).collect();
         let names = load_tag_names(connection, &ids)?;
-        // P1.2：向量装载走请求级共享池（SQL 权威行），池里缺的仍读索引——
-        // 相似度口径（1/(1+L2)，取自 usearch 距离）保持不变，既有读数不漂。
+        // Cosine ranking and the cone fit must see authoritative SQL rows.
+        // Only the legacy L2 path can fall back to an index copy.
         ensure_tag_vectors_loaded(connection, tag_vectors, &ids, dimension)?;
         let mut buffer = vec![0.0f32; dimension];
         let mut tags = Vec::new();
         for (position, id) in ids.iter().enumerate() {
             let vector = match tag_vectors.get(id) {
                 Some(vector) => vector.as_ref().to_vec(),
+                None if similarity_mode == SimilarityMode::Cosine => continue,
                 None => {
                     let found = index.get(*id as u64, &mut buffer).map_err(|error| {
                         format!("Memo pyramid Tag vector read failed: {:?}", error)
@@ -797,6 +798,11 @@ fn analyze_pyramid_routed(
             break;
         }
 
+        // usearch returns L2 order. Small norm differences invert close
+        // neighbours. Preserve warped routing and explicit legacy order.
+        if warped.is_none() && similarity_mode == SimilarityMode::Cosine {
+            tags.sort_by(|a,b| b.similarity.total_cmp(&a.similarity).then(a.id.cmp(&b.id)));
+        }
         let current_energy = magnitude(&residual).powi(2);
         let cone_tags: Vec<(i64, &[f32])> = tags.iter()
             .map(|tag| (tag.id, tag.vector.as_ref())).collect();
@@ -1677,6 +1683,42 @@ fn apply_transport_pair(
 
 /// P3（上游 9aa1f67）：`next = (1 - alpha) * source + alpha * propagated`，单趟同时
 /// 累计对 `current` 的 L1 变化——算术与索引序和「先更新再求非负项 L1 和」一致。
+struct FieldScale {
+    alpha: f64,
+    tolerance: f64,
+    residual: f64,
+    converged: bool,
+}
+
+impl FieldScale {
+    fn new(alpha: f64, tolerance: f64) -> Self {
+        Self { alpha: alpha.clamp(0., 0.999999), tolerance: tolerance.max(1e-15),
+            residual: f64::INFINITY, converged: false }
+    }
+
+    fn advance(&mut self, source: &[f64], propagated: &[f64], current: &mut Vec<f64>, next: &mut Vec<f64>) {
+        if self.converged { return; }
+        self.residual = relax_field(source, propagated, self.alpha, current, next);
+        self.converged = self.residual <= self.tolerance;
+        std::mem::swap(current, next);
+    }
+}
+
+#[test]
+fn converged_scale_stays_frozen_while_peer_moves() {
+    let mut near = FieldScale::new(0., 1e-9);
+    let mut far = FieldScale::new(0.5, 1e-9);
+    let (mut a, mut b) = (vec![1.,0.], vec![1.,0.]);
+    let mut next = vec![0.;2];
+    near.advance(&[1.,0.], &[0.,1.], &mut a, &mut next);
+    far.advance(&[1.,0.], &[0.,1.], &mut b, &mut next);
+    assert!(near.converged && !far.converged);
+    near.advance(&[0.,1.], &[0.,1.], &mut a, &mut next);
+    assert_eq!(a, vec![1.,0.]);
+    assert_eq!(b, vec![0.5,0.5]);
+    assert_eq!(near.residual, 0.);
+}
+
 fn relax_field(
     source: &[f64],
     propagated: &[f64],
@@ -1874,55 +1916,31 @@ fn solve_dual_fields(
         *value /= source_mass;
     }
 
-    let local_alpha = config.local_alpha.clamp(0.0, 0.999999);
-    let transfer_alpha = config.transfer_alpha.clamp(0.0, 0.999999);
     let solve_started = Instant::now();
+    let mut near = FieldScale::new(config.local_alpha, config.local_tolerance);
+    let mut far = FieldScale::new(config.transfer_alpha, config.transfer_tolerance);
     let mut local = source.clone();
     let mut transfer = source.clone();
     let mut next_local = vec![0.0; source.len()];
     let mut next_transfer = vec![0.0; source.len()];
     let mut propagated_local = vec![0.0; source.len()];
     let mut propagated_transfer = vec![0.0; source.len()];
-    let mut local_converged = false;
-    let mut transfer_converged = false;
-    let mut local_residual = f64::INFINITY;
-    let mut transfer_residual = f64::INFINITY;
     let mut iterations = 0;
 
     for iteration in 1..=config.field_max_iterations.max(1) {
         iterations = iteration;
-        // P3（上游 9aa1f67）：两场独立；双场都在动时一趟 CSR 服务两场。
-        if !local_converged && !transfer_converged {
-            apply_transport_pair(
-                artifact,
-                &local,
-                &transfer,
-                &mut propagated_local,
-                &mut propagated_transfer,
-            );
-        } else if !local_converged {
+        // The fields are independent; while both move, one CSR pass serves both.
+        if !near.converged && !far.converged {
+            apply_transport_pair(artifact, &local, &transfer,
+                &mut propagated_local, &mut propagated_transfer);
+        } else if !near.converged {
             apply_transport(artifact, &local, &mut propagated_local);
-        } else if !transfer_converged {
+        } else if !far.converged {
             apply_transport(artifact, &transfer, &mut propagated_transfer);
         }
-        if !local_converged {
-            local_residual =
-                relax_field(&source, &propagated_local, local_alpha, &local, &mut next_local);
-            local_converged = local_residual <= config.local_tolerance.max(1e-15);
-            std::mem::swap(&mut local, &mut next_local);
-        }
-        if !transfer_converged {
-            transfer_residual = relax_field(
-                &source,
-                &propagated_transfer,
-                transfer_alpha,
-                &transfer,
-                &mut next_transfer,
-            );
-            transfer_converged = transfer_residual <= config.transfer_tolerance.max(1e-15);
-            std::mem::swap(&mut transfer, &mut next_transfer);
-        }
-        if local_converged && transfer_converged {
+        near.advance(&source, &propagated_local, &mut local, &mut next_local);
+        far.advance(&source, &propagated_transfer, &mut transfer, &mut next_transfer);
+        if near.converged && far.converged {
             break;
         }
     }
@@ -1950,10 +1968,10 @@ fn solve_dual_fields(
     let transfer_mass = field_mass(&transfer);
     let mut diagnostics = DualFieldDiagnostics {
         iterations,
-        local_converged,
-        transfer_converged,
-        local_residual,
-        transfer_residual,
+        local_converged: near.converged,
+        transfer_converged: far.converged,
+        local_residual: near.residual,
+        transfer_residual: far.residual,
         local_mass,
         transfer_mass,
         solve_ms,
@@ -2993,6 +3011,24 @@ mod v22_residual_tests {
         }
         db.execute_batch("BEGIN").unwrap();
         (db, index)
+    }
+
+    #[test]
+    fn cosine_orders_admitted_sql_originals_and_skips_stale_index_rows() {
+        let (db, index) = fixture();
+        let read = |mode| {
+            let config = PipelineConfig {
+                max_levels: 1, pyramid_top_k: 3, similarity_mode: Some(mode),
+                ..PipelineConfig::default()
+            };
+            let (_, levels, _) = analyze_pyramid(&index,&db,&[1.,0.7,0.3],3,
+                &config,&mut TagVectorPool::new(),None).unwrap();
+            levels[0].iter().map(|t|t.id).collect::<Vec<_>>()
+        };
+        assert_eq!(read(SimilarityMode::Legacy), vec![1,2,99]);
+        assert_eq!(read(SimilarityMode::Cosine), vec![99,1,2]);
+        db.execute("DELETE FROM tags WHERE id=99", []).unwrap();
+        assert_eq!(read(SimilarityMode::Cosine), vec![1,2]);
     }
 
     #[test]

@@ -21,6 +21,7 @@ mod memo_sensing;
 mod memo_vector_pool;
 mod rivermemo_topology_v3;
 mod topology_scoring;
+mod riverfix;
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;

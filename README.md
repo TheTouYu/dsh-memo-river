@@ -5,6 +5,8 @@
 
 Windows Codex 桌面版接入与共享记忆安装见 [codex-adapter/README.md](./codex-adapter/README.md)。
 
+[RiverMemo V6 升级与验证](./docs/RIVERMEMO-V6-2026-12-23.md) 记录了钟形增益分流、可见证据保护、RiverFix 本地试算与撤销，以及 DSH 和 Codex 在固定语料上的对照结果。
+
 **三条命令跑起来**（完整版：[`docs/GETTING-STARTED.md`](./docs/GETTING-STARTED.md)）：
 
 ```bash
