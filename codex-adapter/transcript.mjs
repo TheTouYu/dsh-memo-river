@@ -43,12 +43,16 @@ function appendMessage(messages, item, knownInjections) {
 
 /** Read a bounded tail and accept only Codex's actual user/assistant message events. */
 export function readTranscript(path, knownInjections = []) {
-  if (!path || !existsSync(path)) return [];
+  return readTranscriptTail(path, knownInjections).messages;
+}
+
+export function readTranscriptTail(path, knownInjections = []) {
+  if (!path || !existsSync(path)) return { messages: [], truncated: false };
   const fd = openSync(path, 'r');
-  let text;
+  let text, start;
   try {
     const size = statSync(path).size;
-    const start = Math.max(0, size - 2 * 1024 * 1024);
+    start = Math.max(0, size - 2 * 1024 * 1024);
     const buffer = Buffer.alloc(size - start);
     const count = readSync(fd, buffer, 0, buffer.length, start);
     text = buffer.subarray(0, count).toString('utf8');
@@ -83,5 +87,6 @@ export function readTranscript(path, knownInjections = []) {
       legacy.push({ role: 'assistant', content: p.message, source: { kind: 'model' } });
     }
   }
-  return (modern ? messages : legacy).slice(-80);
+  const history = modern ? messages : legacy;
+  return { messages: history.slice(-80), truncated: start > 0 || history.length > 80 };
 }

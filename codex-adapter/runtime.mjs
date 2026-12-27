@@ -14,7 +14,7 @@ import { FIXED_CONTRACT_TEXT } from '../lib/prompt.js';
 import { workspacePaths, Logger } from '../lib/runtime.js';
 import { settings, atomicJson, readJson } from './config.mjs';
 import { resolveProject, pathKey } from './routing.mjs';
-import { readTranscript } from './transcript.mjs';
+import { readTranscriptTail } from './transcript.mjs';
 
 const MUTATIONS = new Set(['memo_write', 'memo_update', 'memo_supersede', 'memo_merge', 'memo_approve', 'memo_discard', 'memo_tuning']);
 const hash = (text) => createHash('sha256').update(text).digest('hex');
@@ -185,8 +185,9 @@ export class CodexRuntime {
       throw new Error('UserPromptSubmit requires turn_id or event_id to distinguish repeated prompts');
     }
     const turnKey = event.turn_id || (name === 'UserPromptSubmit' ? event.event_id : record.turnKey || 'session');
-    const transcript = event.transcript_path && existsSync(event.transcript_path)
-      ? readTranscript(event.transcript_path, record.injections || []) : null;
+    const tail = event.transcript_path && existsSync(event.transcript_path)
+      ? readTranscriptTail(event.transcript_path, record.injections || []) : null;
+    const transcript = tail?.messages;
     const compactEvent = name === 'PostCompact' || (name === 'SessionStart' && event.source === 'compact');
     const compactRevision = compactEvent
       ? transcript?.findLast((message) => message.source?.plugin === 'compact')?.source.compactionId ||
@@ -227,7 +228,15 @@ export class CodexRuntime {
       }
       result = { hookSpecificOutput: { hookEventName: name, additionalContext: pieces.join('\n\n') } };
     } else if (name === 'PostToolUse') {
-      const pieces = route.entry || existsSync(workspacePaths(record.cwd).dbPath) ? await this.injection(record, state, []) : [];
+      // A large tool result can push all dialogue out of the bounded tail.
+      // Only borrow the matching submission for this query. Keep live blocks
+      // for dedupe, respect compaction, and never claim a new user message.
+      const usePrompt = tail?.truncated && event.turn_id && event.turn_id === record.turnKey &&
+        record.prompt?.trim() && transcript.every((m) => m.source.kind === 'memo-river');
+      const history = usePrompt
+        ? [{ role: 'user', content: record.prompt, source: { kind: 'user' } }, ...transcript]
+        : record.history;
+      const pieces = route.entry || existsSync(workspacePaths(record.cwd).dbPath) ? await this.injection(record, state, [], history) : [];
       if (pieces.length) result = { hookSpecificOutput: { hookEventName: name, additionalContext: pieces.join('\n\n') } };
     } else if (name === 'Stop') {
       const assistant = event.last_assistant_message;
@@ -267,11 +276,11 @@ export class CodexRuntime {
     return result;
   }
 
-  async injection(record, state, messages) {
+  async injection(record, state, messages, history = record.history) {
     // Parallel tool completions belong to the same next model step. Retries of
     // one generation also retain that step, matching DSH's pre-step cadence.
     record.step = messages.length ? 1 : Math.max(record.step, record.modelStep + 1);
-    const agent = { session: { id: state.sessionId, header: { cwd: record.cwd, delegationDepth: record.agentDepth || 0 }, deriveMessages: () => record.history } };
+    const agent = { session: { id: state.sessionId, header: { cwd: record.cwd, delegationDepth: record.agentDepth || 0 }, deriveMessages: () => history } };
     const decision = await this.inject({ agent, turn: record.turn, step: record.step, messages }, async () => ({ kind: 'enter', messages }));
     const added = decision.messages.slice(messages.length);
     const text = added.map(messageText).filter(Boolean);

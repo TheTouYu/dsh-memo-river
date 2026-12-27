@@ -75,6 +75,8 @@ node codex-adapter/install.mjs --package E:\packages\memo-river-codex-build1
 
 UserPromptSubmit 在当前用户输入提交后执行回合首发召回。PostToolUse 刷新真实对话快照，并把同一模型生成产生的并行工具完成事件映射到同一个下一步。PreModelRequest 按生成标识推进模型步，重试沿用原步，压缩采样单独识别。现有注入器据此判断自主态节律。
 
+会话快照最多读取末尾 2 MiB，保留最近 80 条消息。长工具输出可能把全部对话挤出窗口。仅当快照已截断、窗口为空或只剩记忆块、且 PostToolUse 的 `turn_id` 与已保存的用户提交一致时，本次查询才临时借用该轮原问题。原问题只参与历史查询，保留的记忆块仍用于去重。此操作不追加历史、不触发回合首发。窗口内有实际对话或压缩检查点时以快照为准。
+
 PostCompact 更新压缩状态，随后由宿主的 SessionStart `source=compact` 提供上下文输出。压缩后的 `replacement_history` 恢复实际保留的用户与助手内容，压缩摘要单独过滤。仍保留的记忆块继续参与在场去重，已移除的块允许经共享规则补注。SessionStart 的固定契约随压缩恢复重新提供。
 
 读取会话记录时优先依据 Codex 的逐内容来源标识识别真实输入，未知的用户角色上下文生产者自动排除。召回块保留完整原文供哈希去重，查询场过滤器排除这些块。三个可输出上下文的 hooks 使用 `additionalContextLimit=0`，由共享渲染预算约束最终记忆内容，保持正文和闭合标记完整。

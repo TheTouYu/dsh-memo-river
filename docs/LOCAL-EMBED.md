@@ -95,6 +95,24 @@ Linux 的 bundle 缺省给的是 OpenRouter（需要 `TAG_EMBED_KEY`）；Window
 3. **健康检查通过仍超时**：运行 `node scripts/doctor.mjs`。它按当前 shell 的 `MEMO_EMBED_*` 直测主端点一次，不经过插件缓存、重试或保底。核对模型、维度和耗时。体检超时为 20 秒，短文本通过不代表真实查询能在 15 秒内完成。用未缓存的代表性文本查一次 `memo_recall`；按任务 ID 对照服务端的接收、开始、取消和释放时间。若取消后仍运行，先查积压、CPU 和磁盘读取，不要连续补发。
 4. **确认恢复**：主动召回返回候选且 `fallbackReason=none` 后，在有相关记忆的会话验证自动注入；`gate-below-threshold`、`identical-selection` 和 `empty-corpus` 另查，不是通道失败。若仍异常，核对运行中的宿主是否已重新加载编译产物。
 
+### Windows 常驻服务在高负载时超时
+
+如果模型早已加载，多桶却同时出现 `embed-timeout`，先看 `/health` 的首字节耗时，再用 `node scripts/doctor.mjs` 验证真实向量。连健康检查也要等几秒时，核对监听进程、守护脚本和计划任务的调度优先级。以下检查只读，任务名和端口按本机部署替换。
+
+```powershell
+curl.exe --noproxy "*" -sS --max-time 5 -w " firstByte=%{time_starttransfer}" http://127.0.0.1:8091/health
+$listener = Get-NetTCPConnection -LocalPort 8091 -State Listen -LocalAddress 127.0.0.1
+$server = Get-CimInstance Win32_Process -Filter "ProcessId=$($listener.OwningProcess)"
+Get-Process -Id $server.ProcessId,$server.ParentProcessId | Select-Object Id,ProcessName,PriorityClass,ProcessorAffinity
+(Get-ScheduledTask -TaskName DshMemoRiverEmbed).Settings.Priority
+```
+
+2026-12-27 本机的任务优先级为 7，守护脚本与模型进程都是 `BelowNormal`。并行计算集中在少数逻辑核，健康检查曾超过 5 秒，约 318 token 的新请求超过 15 秒。仅将模型进程调到 `Normal` 后，12 次新请求都返回 1024 维向量，p50 69 ms、p90 89 ms。负载随时间变化，这组数据用于验证恢复。
+
+确认改善后再持久化。先用 `Export-ScheduledTask` 备份，保留原设置，只把该任务的 `Settings.Priority` 调到本机已验证的 5（`Normal`），并同步当前守护脚本进程。修改任务不会更新已启动的进程。复核导出差异、当前进程优先级、新向量、主动召回与自动注入。回退时还原原任务优先级和两个进程的原优先级。无需结束其他计算任务或放宽超时。
+
+完整时间线、三组向量测量和写入核对方法见[2026-12-27 故障复盘](INCIDENT-2026-12-27-embed-and-transcript.md)。
+
 ### 何时试预加载
 
 内存充足、怀疑推理期间按需读盘时，先检查 `llama-server --help` 是否支持 `--load-mode none --lazy-mode off`。**同一可执行文件、同一模型、同样的池化和批次**，只在另一回环端口试这两个选项。它会提前读取权重，可能增加启动时间和内存占用，不保证解决所有超时。

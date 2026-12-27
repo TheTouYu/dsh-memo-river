@@ -130,6 +130,58 @@ try {
   history = readTranscript(lifecycleTranscript);
   check('compaction preserves deduplication for blocks retained by the host', liveInjectedKeys(history, getSession('codex:passive-reader')).size > 0);
 
+  // A long run of tool output can evict the entire dialogue from the 2 MiB tail.
+  const toolOutput = { type: 'response_item', payload: { type: 'function_call_output', output: 'x'.repeat(2 * 1024 * 1024) } };
+  const tailPath = join(ISOLATED_ROOT, 'tool-tail.jsonl');
+  const tailHook = async (id, rows, turn = 'long-turn') => {
+    writeFileSync(tailPath, rows.map(JSON.stringify).join('\n') + '\n');
+    return hook('PostToolUse', 'long-session', turn, { tool_use_id: id, transcript_path: tailPath });
+  };
+  await hook('UserPromptSubmit', 'long-session', 'long-turn', event);
+  const savedInject = runtime.inject;
+  let seen;
+  runtime.inject = async (payload, next) => {
+    seen = { history: payload.agent.session.deriveMessages(), claimed: payload.messages, step: payload.step };
+    return next();
+  };
+  try {
+    await hook('PreModelRequest', 'long-session', 'long-turn', { request_id: 'long-run' });
+    await tailHook('tools', [realUser, toolOutput, futureHook]);
+    check('a tool-only truncated tail uses the same turn prompt as history, never as fresh input',
+      seen.history.length === 1 && seen.history[0].content === event.prompt && seen.history[0].source.kind === 'user' &&
+      seen.claimed.length === 0 && seen.step > 1 && runtime.sessions.get('long-session').history.length === 0);
+    await tailHook('dedupe', [toolOutput, hookRow]);
+    check('prompt fallback preserves live injections without querying their text',
+      seen.history.filter(isDialogMessage).map(messageText).join('|') === event.prompt && seen.history.at(-1).content === originalInjection);
+    await tailHook('stale', [toolOutput, futureHook], 'different-turn');
+    check('no fallback from another turn', seen.history.length === 0);
+    await tailHook('no-id', [toolOutput, futureHook], null);
+    check('an unverified turn cannot borrow a saved prompt', seen.history.length === 0);
+    await tailHook('small', [futureHook]);
+    check('a complete empty transcript is not mistaken for a clipped tail', seen.history.length === 0);
+    const fullWindow = Array(80).fill(hookRow);
+    await tailHook('exact-window', fullWindow);
+    check('exactly 80 retained messages do not imply truncation',
+      seen.history.length === 80 && !seen.history.some(isDialogMessage));
+    await tailHook('message-limit', [realUser, ...fullWindow]);
+    check('the 80-message limit can evict dialogue even below the byte limit',
+      seen.history.length === 81 && seen.history.filter(isDialogMessage).map(messageText).join('|') === event.prompt &&
+      runtime.sessions.get('long-session').history.length === 80);
+    await tailHook('dialogue', [toolOutput, messageRow('assistant', '保留的真实回答')]);
+    check('recent dialogue takes precedence over saved prompt', seen.history.length === 1 && seen.history[0].content === '保留的真实回答');
+    await tailHook('no-retained', [toolOutput, { type: 'compacted', payload: { replacement_history: [] } }]);
+    check('an explicit empty compaction cannot resurrect the old prompt', seen.history.length === 1 && seen.history[0].source.plugin === 'compact');
+  } finally { runtime.inject = savedInject; }
+  const longState = getSession('codex:long-session');
+  const priorAutoStep = longState.lastAutoStep;
+  for (let i = 0; i < runtime.config.inject.autonomousInjectEverySteps; i++) {
+    await hook('PreModelRequest', 'long-session', 'long-turn', { request_id: `long-cadence-${i}` });
+  }
+  await tailHook('cadence', [toolOutput, futureHook]);
+  check('a real autonomous recall runs after tool output evicts all dialogue',
+    longState.lastAutoStep > priorAutoStep && longState.lastInjectMode === 'autonomous' &&
+    longState.lastFallbackReason !== 'empty-query-field' && longState.recallFailureStreak === 0);
+
   await hook('PreModelRequest', 'passive-reader', 'p1', { request_id: 'generation-1', attempt_number: 1, kind: 'sampling' });
   await hook('PostToolUse', 'passive-reader', 'p1', { tool_use_id: 'parallel-1', transcript_path: lifecycleTranscript });
   const afterFirstTool = runtime.sessions.get('passive-reader').step;
